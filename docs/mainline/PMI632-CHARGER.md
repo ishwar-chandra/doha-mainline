@@ -47,8 +47,197 @@ battery isn't charging, so 0 is reported only after two reads below 3.2 V
 (the stock cut-off), 50 s or more apart with none above it in between. A
 voltage that can't be read, or is outside 2.5-4.7 V, keeps the last level, or
 gives 1 % if there was none yet. If the ADC fails for good, the level
-freezes; the kernel log says so. `current_now`, the charge counter and the
-cycle count need the fuel gauge (QG), which has no driver.
+freezes; the kernel log says so. The battery current comes from the fuel
+gauge's ADC since patch 0194 (next section); the cycle count needs more of
+the fuel gauge (QG) than that.
+
+**Android's level doesn't follow on battery** (#334 run p334b-bt-on,
+2026-12-20: 89 % for 105 min while the kernel read 65-71 %). Two causes:
+
+1. `sleep-check.sh` runs `dumpsys battery unplug`, which sets
+   BatteryService's `mUpdatesStopped`: every health update after it is
+   ignored until `dumpsys battery reset` (healthd's 08:36:08 `l=71` has no
+   `battery_level` event). Its "battery at end" line is therefore the value
+   at the unplug. Scripts that need the level under `unplug` must read
+   `/sys/class/power_supply/pmi632-battery/capacity` (or `voltage_now`).
+2. Even without that, healthd only reads the battery on a `power_supply`
+   uevent. On battery its wake alarm runs at the slow 600 s interval, and
+   AOSP's `HealthLoop::MainLoop` re-arms that timer (`timerfd_settime`)
+   for every epoll batch before handling it, so the alarm's own `read()`
+   then fails with EAGAIN and `PeriodicChores()` is skipped: the log shows
+   `HealthLoop: wakealarm_event: read wakealarm fd failed` 10 times in
+   105 min, and no `healthd: battery` line. Phones with a fuel gauge don't
+   notice, because the gauge sends uevents; this driver sends none.
+   Fix (patch 0193, tested on p302e: Android's level follows the driver, #302 comment 12221): a deferrable
+   60 s delayed work in the driver reads capacity and status and calls
+   `power_supply_changed()` on the battery when either changed (and on the
+   charger when its online state changed), so healthd reads it on its next
+   wake. Check on the phone: `healthd: battery l=` lines follow the kernel
+   level on battery.
+
+**Battery current from the QG ADC** (patch 0194, #302, read-only run on the
+phone 2026-12-20, image p302q, log `~/doha/mainline/logs/p302q/`). The PMI632's QGauge at
+0x4800 (same SPMI slave and regmap as the charger) samples VBAT and IBAT; it
+has no hardware coulomb counter (downstream's level is computed in the
+closed `hvdcp_opti`, see `~/doha/mainline/m5-orchestration/research/qg-302-plan.md`).
+The driver only reads it:
+
+| `pmi632-battery` property | source |
+|---|---|
+| `current_now` | `0x48c2` LAST_ADC_I, last single sample |
+| `current_avg` | `0x4882` S2_NORMAL_AVG_I, average of the last FIFO period |
+| `voltage_ocv` | `0x4870` S7_PON_OCV_V, taken at the last cold power-on (static per boot) |
+| `charge_counter` | level x 4000 mAh, not a measurement (as downstream reports it) |
+
+`voltage_now` stays on ADC5 `vbat`. Scaling from downstream: 194.637 uV/LSB;
+152.588 uA/LSB for SUBTYPE 0x3 (5 A), 305.176 for 0x4, read at probe.
+**Unverified**: the scale on doha. The sign is settled (run p302q, below):
+the raw register is positive for discharge, so the driver negates it for
+`current_now` and `current_avg` (negative = discharge, as the ABI wants;
+downstream passes the raw sign through). The one-time probe log lines still
+print the raw sign. The probe logs TYPE/SUBTYPE, STATUS1-3, the FIFO length,
+accumulation count and interval (0x4851/0x4852) and the raw and scaled
+values once (`QG raw:` and `QG (unverified scale):` lines).
+
+The four properties are only listed if TYPE is 0x0D, SUBTYPE is known,
+QG_OK (`0x4808` bit 7) is set and LAST_ADC_V is plausible at probe;
+otherwise the battery supply has its old property list. If LAST_ADC_V and
+LAST_ADC_I stay unchanged for 3 notify periods (3 min) or QG_OK clears later,
+the current and OCV read `-ENODATA` ("QG samples frozen" in the log) until
+they move again. Whether QG samples at all on a mainline cold boot, without
+downstream's `qg_hw_init` setup, is unknown.
+
+**Result of the first run (p302q, mainline cold boot, cable in, 15 min):**
+QG samples without any setup: TYPE 0x0D, SUBTYPE 0x03, QG_OK set, the FIFO
+count and the data registers move. LAST_ADC_V x 194.637 uV matches ADC5 vbat
+within a few mV (20077 -> 3.908 V against 3.907 V; PON OCV 20343 -> 3.9595 V,
+plausible). The current register is 0 at idle (the average decays to 0 within
+a minute) and nonzero only while the CPUs are loaded: raw +3500..3780, which
+at 152.588 uA/LSB is +530..580 mA (FIFO average 531..543 mA). During that
+load the input is capped at 500 mA, VBAT sagged 3.91 -> 3.70 V and the supply
+reported "Not charging", so the battery was discharging: **raw sign is
+positive for discharge, the opposite of the power_supply ABI** (and of
+LineageOS's `battery/current_now`, +483 mA while charging). The driver now
+negates it (patch 0194, amended 2026-12-21; re-run, see p302r below). The scale is consistent (Lineage showed ~483 mA charging, QG ~530
+mA under load) but not proven by a known load. Idle current is not measured at
+all (reads 0), so the current can't serve for coulomb counting at rest
+without more QG setup. Only data registers 0x09-0x0b, 0x80-0xcf changed, plus
+status bits 0x4808 (c3->c1) and 0x480d (02->01), which are read-only status.
+`qg-check.sh`'s scaled voltage prints are wrong (negative); use the raw values. Its current columns are raw too, so they stay positive for discharge even with the negating driver.
+
+**Result of the second run (p302r, 2026-12-21, kernel 103bd4867 = patch 0194
+with the negation, logs `~/doha/mainline/logs/p302r/`): sign PASS.**
+- Cable in, charging off ("Not charging"): `current_now` 0, `current_avg`
+  decays to 0 at idle, VBAT ~4.30 V.
+- CPU load (8 busy loops), cable in but the charger not supplying:
+  `current_now` -611..-842 mA, `current_avg` -661..-700 mA, VBAT 4.30 -> 3.97 V.
+- Unplugged (usb online 1 -> 0, "Discharging"), screen on, 90 s
+  (`unplugged-sample.txt`): `current_now` -79..-449 mA, `current_avg`
+  -39..-176 mA.
+- Lesson: the on-phone logger died at the unplug (cause unknown) and the phone
+  went into s2idle, so Wi-Fi adb stopped answering until power was pressed.
+  Before unplugging a test phone: hold a kernel wakelock
+  (`echo x > /sys/power/wake_lock`) and check the logger survives a USB
+  disconnect.
+- Still open: the scale (no known load yet), idle current with the cable in
+  (reads 0), step 2 (software coulomb counting) and a level from OCV.
+
+**Level from OCV and software charge counting** (patch 0200, #302 step 2,
+2026-12-21; kernel branch `qg-level-302` = 5f397b100 on `rear-cam-347`,
+image `~/doha/mainline/android/p302s-t3600-enforcing-adbkey`, not run on the
+phone yet). Own textbook code, nothing from `hvdcp_opti`:
+
+- **Start**: QG's S7 power-on OCV (0x4870) through the driver's OCV table.
+  S7 is only renewed at a cold power-on, so after a warm reboot it can be
+  hours old: it is used only if it agrees within 10 points with VBAT (ADC5)
+  corrected for the load, `vbat - ibat x 150 mOhm` (constant resistance, a
+  guess from the ~80 mV sag at 0.5-1 A in comment 12221); otherwise that
+  corrected VBAT is the start. S7 only at the first start of a boot.
+- **Counting**: every 10 s (deferrable work) the S2 average current (0x4882)
+  is integrated against the monotonic clock (trapezoid) and the design
+  capacity, 4000 mAh (the profile's FCC is 3891-4128 mAh by temperature).
+  `capacity` = count / 4000 mAh, `charge_counter` = the count in uAh.
+- **Suspend** is not counted (the monotonic clock stops, and the work
+  doesn't run). Two re-anchors correct it: at rest (|avg I| and |last I|
+  below 20 mA for 30 polls = 5 min, e.g. idle with the cable in and charging
+  off) VBAT is the OCV and the count moves 1/8 of the way to it per poll; a
+  new S3 good OCV (0x4874, taken by QG at rest after deep sleep; whether it
+  ever changes on mainline is unknown) resets it, with a log line.
+- **Table**: the existing 12-point table in the driver, 25 C column of the
+  ATL profile `qg-batterydata-kd40-atl-4000mah.dtsi` (`pc-temp-v1-lut`;
+  the SCUD profile is within ~2 mV). GPL-2.0 source, so it stays in the GPL
+  driver, not in the BSD-3 dts. No temperature columns, no ESR table.
+- Status Full sets 100 %. The 0 % rule (two reads below 3.2 V, 50 s apart)
+  and the 1 % floor are unchanged. Without QG currents (QG_OK clear or frozen
+  samples) the level goes back to the plain VBAT estimate and the count
+  restarts from corrected VBAT when they move again ("coulomb counter stops"
+  / "starts" in the log).
+- Review risks from PR #345: `voltage_ocv` stays readable while the samples
+  look frozen (it is a stored value), and the frozen check now runs every
+  10 s (18 polls = 3 min) and also compares the FIFO count (0x480a bits 3:0).
+- Still read only: no QG, hold, IRQ or SDAM write, nothing kept across
+  boots. LineageOS's level after a mainline run is unaffected by this count.
+
+**Fix and p302t result (2026-12-21, patch 0201, kernel 5f397b100 + one commit,
+image `~/doha/mainline/android/p302t-t3600-enforcing-adbkey`, logs
+`~/doha/mainline/logs/p302t/`):** raw 0x8000 in the S2 average V/I is "not
+ready" (-EAGAIN), as are |I| > 4 A and avg V outside 2.5-4.6 V. Until a valid S2
+sample exists the count does not start and the PON-vs-VBAT check does not run
+(a running count skips the poll); the level is clamped to 0..100 in the
+conversions, and the count was already clamped to the design capacity (and set
+to it at status Full). Phone, cable in, LineageOS showed 100 % (4336 mV) before.
+Probe still read avg 0x8000 at 2.4 s, then dmesg at 22.8 s: `coulomb counter
+starts at 96 % (PON OCV 4338264 uV = 96 %, VBAT 4334364 uV at -11749 uA = 96 %)`
+(S7 used), dumpsys level 96. Idle 5 min: 96 %, charge_counter 3839933 -> 3837449
+uAh (96 % x 40000 = 3840000). CPU load 5 min (-460..-650 mA avg): 96 -> 95 %,
+3837449 -> 3786749 uAh (-51 mAh, about 650 mA x 5 min = 54 mAh), VBAT fell to
+4.03 V and recovered to 4.30 V with no jump of the level; 3 min rest: 95 %.
+Status "Not charging" throughout, no `QG samples frozen`. Back on LineageOS:
+99 %, no SIM, data off. Not tested: on battery (owner unplugs), other variants.
+
+**p302s result (2026-12-21, FAILED at step 1, logs `~/doha/mainline/logs/p302s/run/`):**
+LineageOS showed 100 % (4343 mV) before the run. At probe (2.4 s after boot)
+QG's average registers read 0x8000 (invalid, S2 not ready yet): the driver
+took them as avg V 6377865 uV and avg I -5000003 uA, so the start check
+"S7 within 10 points of corrected VBAT" failed (VBAT corrected by a bogus
+5 A = 4 %, S7 PON OCV 4343519 uV = 97 %) and the count started at 4 %
+(`coulomb counter starts at 4 %`), dumpsys level 5. Idle then drifted 5 -> 4
+with charge_counter 181369 -> 178693 uAh (4 % x 40000 = consistent with the
+wrong start); no `QG samples frozen`. Steps 2-3 not meaningful. Fix: treat
+raw 0x8000 as invalid (do not start the count, or use ibat 0) until the S2
+average is valid, and keep S7 when VBAT is only unverified. Phone back on
+LineageOS: 100 %, no SIM, data off.
+
+Phone test (p302s; the unplug steps need the owner, who pulls and puts back
+the cable; hold a kernel wakelock first, see p302r):
+1. dmesg: one `coulomb counter starts at N %` line with the PON OCV and VBAT
+   values; N within ~5 points of LineageOS's level just before the reboot.
+   Note whether it was a cold boot (S7 used) or the VBAT fallback.
+2. Cable in, idle: `capacity` steady; after 5 min at rest it drifts at most
+   a few points towards the VBAT table level. `charge_counter` = capacity x
+   40000 uAh within 1 %.
+3. CPU load 5 min (8 busy loops): `capacity` falls smoothly by about
+   |current_avg| x 5 min / 4000 mAh (~1-2 points at -700 mA), no jump back
+   when the load stops (the old VBAT level jumped by ~10).
+4. Owner unplugs, 10-15 min screen on: same check on battery; `dumpsys
+   battery` level follows (healthd uevents, patch 0193). Owner plugs back in.
+5. Scale check, if a known load is found: the count's drop over a long run
+   against LineageOS's level after it (coarse, LineageOS learns capacity).
+6. No `QG samples frozen` line; `voltage_ocv` readable all the time.
+
+Never written: QG hold bits (0x4841/0x4842), the state trigger 0x4840, config
+0x4843-0x4868, QG IRQ enable/clear (no QG interrupt is requested) and SDAM.
+16-bit values are read as one SPMI transfer without hold; two reads must agree
+within 2 LSB, else a third is used. So LineageOS finds QG as it left it; its
+level may jump after a long mainline run, as it can't know the charge used.
+
+Hardware check (read only, unattended):
+`~/doha/mainline/logs/p302q/tools/qg-check.sh` (QG dump 0x4800-0x48ff before
+and after, every 10 s for 15 min: raw and scaled QG V/I, ADC5 vbat, the
+supply properties; 3 min idle, then CPU load). Pass: TYPE 0x0D, QG_OK 1,
+LAST_ADC_V within 20 mV of ADC5 vbat and changing, idle -100..-600 mA on battery (with the cable in and charging off it reads 0, see p302q/p302r) and a
+larger negative step under load, only data registers changed between the
+dumps.
 
 **Temporary:** keyed test builds never shut down for an empty battery
 (`config_shutdownIfNoPower` false, in the device folder

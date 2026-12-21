@@ -1,0 +1,107 @@
+From 0cb0db38975cd1290e123d36508de76be252390c Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 20 Dec 2026 14:52:20 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: send uevents when the
+ level or status changes
+
+The driver has no fuel gauge interrupt and sent no power_supply uevent, so
+Android's healthd never re-read the battery: on battery its periodic
+wakealarm read fails (the timerfd is re-armed before the read), and the
+level froze at 89% for 105 minutes while the cell read 65-71%.
+
+Add a deferrable 60 s delayed work that reads the capacity and status and
+calls power_supply_changed() on the battery when either moved, and on the
+charger when the online state moved.
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 40 +++++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 604662de9..b5d17624d 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -158,6 +158,7 @@ enum {
+ #define VBAT_OV_MARGIN_UV	100000
+ 
+ #define MONITOR_PERIOD		msecs_to_jiffies(5000)
++#define NOTIFY_PERIOD		msecs_to_jiffies(60000)
+ 
+ /*
+  * The charger watchdog in the MISC block. The bootloader/LineageOS leave
+@@ -258,6 +259,8 @@ struct pmi632_chg {
+ 	struct power_supply *chg_psy;
+ 	struct power_supply *bat_psy;
+ 	struct delayed_work monitor;
++	struct delayed_work notify;	/* uevents when the level or status moved */
++	int last_cap, last_status, last_online;
+ 
+ 	struct mutex lock;	/* control state, register writes, capacity */
+ 	enum pmi632_control control;
+@@ -1105,6 +1108,32 @@ static int pmi632_get_iio(struct pmi632_chg *chg, const char *name,
+  * the monitor. Registered after the power supplies, so on unbind it runs
+  * before they go away; "dying" keeps a late "on" from restarting it.
+  */
++/*
++ * This driver has no fuel gauge that raises interrupts, so nothing tells
++ * user space that the level moved. Android's healthd only re-reads the
++ * battery on a power_supply uevent (its own periodic read is unreliable),
++ * so the level froze. Deferrable: it needs no wake from suspend.
++ */
++static void pmi632_notify(struct work_struct *work)
++{
++	struct pmi632_chg *chg = container_of(work, struct pmi632_chg,
++					      notify.work);
++	int cap = pmi632_bat_capacity(chg);
++	int status = pmi632_status(chg);
++	int online = pmi632_usb_online(chg);
++
++	if (cap != chg->last_cap || status != chg->last_status) {
++		chg->last_cap = cap;
++		chg->last_status = status;
++		power_supply_changed(chg->bat_psy);
++	}
++	if (online != chg->last_online) {
++		chg->last_online = online;
++		power_supply_changed(chg->chg_psy);
++	}
++	queue_delayed_work(system_wq, &chg->notify, NOTIFY_PERIOD);
++}
++
+ static void pmi632_stop(void *data)
+ {
+ 	struct pmi632_chg *chg = data;
+@@ -1117,6 +1146,7 @@ static void pmi632_stop(void *data)
+ 		chg->control = CTRL_OFF;
+ 	mutex_unlock(&chg->lock);
+ 	cancel_delayed_work_sync(&chg->monitor);
++	cancel_delayed_work_sync(&chg->notify);
+ }
+ 
+ static int pmi632_chg_probe(struct platform_device *pdev)
+@@ -1138,6 +1168,7 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 	INIT_DELAYED_WORK(&chg->monitor, pmi632_monitor);
++	INIT_DEFERRABLE_WORK(&chg->notify, pmi632_notify);
+ 	platform_set_drvdata(pdev, chg);
+ 
+ 	chg->regmap = dev_get_regmap(dev->parent, NULL);
+@@ -1193,7 +1224,14 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 	if (IS_ERR(chg->bat_psy))
+ 		return dev_err_probe(dev, PTR_ERR(chg->bat_psy),
+ 				     "failed to register the battery\n");
+-	return devm_add_action_or_reset(dev, pmi632_stop, chg);
++	ret = devm_add_action_or_reset(dev, pmi632_stop, chg);
++	if (ret)
++		return ret;
++	chg->last_cap = pmi632_bat_capacity(chg);
++	chg->last_status = pmi632_status(chg);
++	chg->last_online = pmi632_usb_online(chg);
++	queue_delayed_work(system_wq, &chg->notify, NOTIFY_PERIOD);
++	return 0;
+ }
+ 
+ static void pmi632_chg_shutdown(struct platform_device *pdev)
+-- 
+2.53.0
+

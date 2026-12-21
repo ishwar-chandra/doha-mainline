@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 09:04:53 +0000
+Subject: [PATCH 37/37] libcamera: add the Samsung S5KGM1 (rear camera)
+
+Sensor helper, static properties, lens (f/1.7, 4.71 mm from the vendor
+camera data) and an uncalibrated tuning file for the software ISP, plus the
+variant without the colour matrix: the HAL's ipa-nocolour directory replaces
+libcamera's whole search path, so without its own s5kgm1.yaml the rear camera
+would fall back to the defaults (no 64 black level) on the CPU ISP, the
+default (doha_android#347). Black level (64 at 10 bits) is measured; the gain
+step (1/32, register 0x20..0x200) and the 2-frame delays are the front
+sensor's, untested on this one.
+---
+ Android.bp                                    | 18 ++++++++++++
+ src/android/camera_capabilities.cpp           |  1 +
+ src/android/camera_hal_manager.cpp            |  6 ++--
+ src/ipa/libipa/camera_sensor_helper.cpp       | 19 ++++++++++++
+ src/ipa/softisp/data/meson.build              |  1 +
+ src/ipa/softisp/data/s5kgm1-nocolour.yaml     | 16 ++++++++++
+ src/ipa/softisp/data/s5kgm1.yaml              | 29 +++++++++++++++++++
+ .../sensor/camera_sensor_properties.cpp       | 21 ++++++++++++++
+ 8 files changed, 108 insertions(+), 3 deletions(-)
+ create mode 100644 src/ipa/softisp/data/s5kgm1-nocolour.yaml
+ create mode 100644 src/ipa/softisp/data/s5kgm1.yaml
+
+diff --git a/Android.bp b/Android.bp
+index 91b6030..0da0750 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -132,6 +132,8 @@ cc_library_shared {
+     required: [
+         "libcamera-s5k2x5.yaml",
+         "libcamera-s5k2x5-nocolour.yaml",
++        "libcamera-s5kgm1.yaml",
++        "libcamera-s5kgm1-nocolour.yaml",
+     ],
+ }
+ 
+@@ -143,6 +145,22 @@ prebuilt_etc {
+     filename: "s5k2x5.yaml",
+ }
+ 
++prebuilt_etc {
++    name: "libcamera-s5kgm1.yaml",
++    vendor: true,
++    src: "src/ipa/softisp/data/s5kgm1.yaml",
++    sub_dir: "libcamera/ipa/softisp",
++    filename: "s5kgm1.yaml",
++}
++
++prebuilt_etc {
++    name: "libcamera-s5kgm1-nocolour.yaml",
++    vendor: true,
++    src: "src/ipa/softisp/data/s5kgm1-nocolour.yaml",
++    sub_dir: "libcamera/ipa-nocolour/softisp",
++    filename: "s5kgm1.yaml",
++}
++
+ // Same sensor without the colour matrix: the HAL points
+ // LIBCAMERA_IPA_CONFIG_PATH at /vendor/etc/libcamera/ipa-nocolour when the
+ // matrix is off (doha_android#239).
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 4f37522..a0e2541 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -56,6 +56,7 @@ const std::vector<Size> camera3Resolutions = {
+ /* By sensor: the module isn't in any libcamera property */
+ const std::map<std::string, CameraCapabilities::Lens> lenses = {
+ 	{ "s5k2x5", { 3.81f, 2.0f } },
++	{ "s5kgm1", { 4.71f, 1.7f } },
+ };
+ 
+ /*
+diff --git a/src/android/camera_hal_manager.cpp b/src/android/camera_hal_manager.cpp
+index 878f8bb..d5d9717 100644
+--- a/src/android/camera_hal_manager.cpp
++++ b/src/android/camera_hal_manager.cpp
+@@ -73,9 +73,9 @@ int CameraHalManager::init()
+ 	 * hand wins.
+ 	 *
+ 	 * LIBCAMERA_IPA_CONFIG_PATH replaces the whole search path, and the
+-	 * ipa-nocolour directory holds only softisp/s5k2x5.yaml: another
+-	 * sensor's tuning file would not be found there and fall back to the
+-	 * defaults.
++	 * ipa-nocolour directory holds only softisp/s5k2x5.yaml and
++	 * s5kgm1.yaml: another sensor's tuning file would not be found there
++	 * and fall back to the defaults.
+ 	 */
+ 	if (!getenv("LIBCAMERA_IPA_CONFIG_PATH")) {
+ 		const char *mode = getenv("LIBCAMERA_SOFTISP_MODE");
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index 89ef4d8..7821440 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -973,6 +973,25 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperS5k2x5, "s5k2x5")
+ 
++class CameraSensorHelperS5kgm1 : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperS5kgm1()
++	{
++		/* Measured: 64 at 10bits. */
++		blackLevel_ = 4096;
++		/*
++		 * Register 0x0204, 0x20 (1x) to 0x200 (16x): steps of 1/32, as
++		 * on the S5K2X5 (the driver's range; the step is the front
++		 * sensor's, not measured on this one yet).
++		 */
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
++		/* What the kernel driver leaves between exposure and frame length. */
++		exposureMargin_ = 8;
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER(CameraSensorHelperS5kgm1, "s5kgm1")
++
+ class CameraSensorHelperVd55g1 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/ipa/softisp/data/meson.build b/src/ipa/softisp/data/meson.build
+index b1e9269..51ea4d8 100644
+--- a/src/ipa/softisp/data/meson.build
++++ b/src/ipa/softisp/data/meson.build
+@@ -2,6 +2,7 @@
+ 
+ conf_files = files([
+     's5k2x5.yaml',
++    's5kgm1.yaml',
+     'uncalibrated.yaml',
+ ])
+ 
+diff --git a/src/ipa/softisp/data/s5kgm1-nocolour.yaml b/src/ipa/softisp/data/s5kgm1-nocolour.yaml
+new file mode 100644
+index 0000000..c21408d
+--- /dev/null
++++ b/src/ipa/softisp/data/s5kgm1-nocolour.yaml
+@@ -0,0 +1,16 @@
++# SPDX-License-Identifier: CC0-1.0
++# Samsung S5KGM1, without the colour matrix of s5kgm1.yaml. The Moto G8 Plus
++# HAL points libcamera here (as softisp/s5kgm1.yaml in another directory) when
++# the colour matrix is off: by default on the CPU software ISP, where the
++# matrix costs too much for 30 fps at 1080p (doha_android#347).
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++      # 64 at 10 bits, as a 16-bit value
++      blackLevel: 4096
++  - Awb:
++  - Adjust:
++  - Agc:
++...
+diff --git a/src/ipa/softisp/data/s5kgm1.yaml b/src/ipa/softisp/data/s5kgm1.yaml
+new file mode 100644
+index 0000000..c02aac7
+--- /dev/null
++++ b/src/ipa/softisp/data/s5kgm1.yaml
+@@ -0,0 +1,29 @@
++# SPDX-License-Identifier: CC0-1.0
++# Samsung S5KGM1. Not calibrated: the colour matrix is borrowed from another
++# sensor (the front S5K2X5's, itself borrowed), and there is no lens shading
++# table (the CPU debayer can't apply one at this version).
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++      # 64 at 10 bits, as a 16-bit value
++      blackLevel: 4096
++  - Awb:
++  # Borrowed, not measured: the 4640 K matrix of the Sony IMX708 in
++  # src/ipa/rpi/pisp/data/imx708.json (Raspberry Pi Ltd, BSD-2-Clause).
++  # A phone-class sensor with an IR cut filter and one of the milder
++  # matrices there, so it amplifies noise less. Each row sums to 1, so
++  # grey stays grey and the AWB is not affected. One entry only: the grey
++  # world AWB's colour temperature comes from raw means, too rough to
++  # choose between matrices. Replace with a calibration from a colour
++  # chart (utils/tuning) when one is available.
++  - Ccm:
++      ccms:
++        - ct: 4640
++          ccm: [  1.52972, -0.35168, -0.17804,
++                 -0.28309,  1.67098, -0.38788,
++                  0.01695, -0.57209,  1.55515 ]
++  - Adjust:
++  - Agc:
++...
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 3759d65..5b91ec4 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -640,6 +640,27 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 2
+ 			},
+ 		} },
++		{ "s5kgm1", {
++			/* 0.8 um native pixels, the 8000x6000 array binned 2x2 */
++			.unitCellSize = { 800, 800 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				{ controls::draft::TestPatternModeColorBarsFadeToGray, 3 },
++				{ controls::draft::TestPatternModePn9, 4 },
++				/*
++				 * No corresponding test pattern mode for:
++				 * 1: "Solid color", the driver sets no colour
++				 */
++			},
++			/* As the front sensor's; not measured on this one yet */
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "vd55g1", {
+ 			.unitCellSize = { 2160, 2160 },
+ 			.testPatternModes = {

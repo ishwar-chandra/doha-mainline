@@ -534,3 +534,64 @@ no mobile data needed):**
    `..Em` and the emergency dialer opens.
 A real 112 call (guard off) is not part of this plan; only the owner can
 decide on it.
+
+## Dual-SIM probe without a SIM (#281 step D0, 2026-12-20)
+
+Read-only probe on the test unit (dual-SIM XT2019-1, no SIM in), image
+`p1222f-enforcing-adbkey`, logs `~/doha/mainline/logs/p281-d0/d0.txt`. Tool:
+`qmi-probe list|info` (aarch64 build of qcom-open-daemons, pushed to
+`/data/local/tmp` for the run; it is not in the image). Nothing written.
+
+- `ro.boot.dualsim=true`, `ro.boot.radio=ROWN`; `persist.radio.multisim.config`
+  and `ro.telephony.sim_slots.count` are unset (the product sets neither yet).
+- QRTR: every QMI service the radio needs (DMS 2, NAS 3, WMS 5, Voice 9, UIM 11,
+  CAT 10, WDS 1, QOS 4, DSD 42, IMS 77) is a **single record, instance 0**.
+  So the dsds modem does not publish one instance per subscription: a second
+  subscription is likely addressed by a client-side bind (the NAS/WMS bind
+  messages were not probed), not by connecting to a second instance.
+- UIM Get Card Status returns two card entries, both in error state (no SIM);
+  a populated SIM is needed to confirm they are the two slots.
+- DMS returned one IMEI (with imei-sv, esn, meid), operating mode low-power;
+  NAS: not registered, signal query errors (QMI error 74).
+- Not probed: NAS Dual Standby Preference / bind-subscription messages (no
+  typed client; qmi-probe has no such command), so the NAS/WMS bind message
+  ids stay unknown.
+
+### D1a: read-only `raw` queries, no SIM (#281, 2026-12-21)
+
+Same image (`p1222f-enforcing-adbkey`, `test-boot.sh run ... super`, 1800 s
+bring-up timer), `radio-hal-open` running, `qmi-probe` from qcom-open-daemons
+branch `dsds-281-raw` (43e32af) pushed to `/data/local/tmp`. Only the five
+no-TLV reads of `dsds-281-d1.md` section 5, no `--bind`, nothing written. Log
+(IMEI/ESN redacted): `~/doha/mainline/logs/d1a-281/d1a.txt`; raw hex in
+`dsds-281-d1.md` section 6. No SIM (`gsm.sim.state` ABSENT). All five returned
+result success on the first try, no retries.
+
+Decoding below is from the raw hex only. Meanings marked "assumed" come from
+libqmi / QMI message layouts and were not checked against this modem.
+
+- NAS 0x5C Get Dual Standby Preference: success, so the firmware speaks the
+  dual-standby messages (not "unsupported"). TLVs 0x10=01, 0x11..0x14=00,
+  0x15=`0100000000000000`. Assumed: 0x10=01 is "dual standby". The meanings of
+  0x11..0x15 are unknown.
+- WMS 0x58 Get Subscription Binding: success, TLV 0x10 = 00. Assumed: 00 is
+  "primary".
+- UIM 0x47 Get Slot Status: success. TLV 0x10 is one 21-byte TLV: a count byte
+  `02`, then two 10-byte entries (`01000000010000000100` and
+  `01000000010000000200`, they differ only in the ninth byte). TLVs 0x12
+  (`020000`) and 0x13 (`0202030203`) are also present. Slot-field decoding
+  (e.g. "no card") is unverified; with a SIM in the entries can be compared.
+- UIM 0x2F Get Card Status: success, TLV 0x10 = four `ffff` slot indices, count
+  `02`, two 6-byte card records (`020000000300` each), first byte 2. Assumed from
+  libqmi's record layout: state 2 is "error". D0's `qmi-probe info` decoded the same two cards
+  as `error(2) (error 3)`, so the result matches D0 (both come from the same
+  message with no SIM).
+- DMS 0x25 Get IDs: success. Per libqmi: TLV 0x10 ESN (len 8 here), 0x11 IMEI
+  (len 15), 0x12 MEID (len 14), 0x13 IMEI SV (len 1, `30`). Earlier text had
+  these labels shifted by one. Only one IMEI is returned by this message.
+
+Facts above not in the decoded reads: the 1800 s bring-up timer is
+`ro.boot.doha.timeout` in `logs/p281-d1a-boot/getprop.txt`;
+commit 43e32af is from `dsds-281-d1.md`. `gsm.sim.state` ABSENT is in the
+`d1a.txt` header line.
+

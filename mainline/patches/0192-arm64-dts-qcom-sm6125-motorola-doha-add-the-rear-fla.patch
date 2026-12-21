@@ -1,0 +1,72 @@
+From 8d4409dbd05999bfdde7a5fc84bcc521847418fa Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 20 Dec 2026 09:46:46 +0000
+Subject: [PATCH 3/3] arm64: dts: qcom: sm6125-motorola-doha: add the rear
+ flash LED
+
+PMI632 flash channels 1+2 drive the one rear LED (stock DT: switch 0 with
+led-mask 3). Limits (torch 500 mA, flash 1000 mA, 1.28 s) are conservative
+choices, not taken from a cited source; strobe is untested.
+---
+ arch/arm64/boot/dts/qcom/pmi632.dtsi          |  6 ++++++
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 20 +++++++++++++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/pmi632.dtsi b/arch/arm64/boot/dts/qcom/pmi632.dtsi
+index 65114c216..038207759 100644
+--- a/arch/arm64/boot/dts/qcom/pmi632.dtsi
++++ b/arch/arm64/boot/dts/qcom/pmi632.dtsi
+@@ -220,6 +220,12 @@ pmi632_lpg: pwm {
+ 			status = "disabled";
+ 		};
+ 
++		pmi632_flash: led-controller@d300 {
++			compatible = "qcom,pmi632-flash-led", "qcom,spmi-flash-led";
++			reg = <0xd300>;
++			status = "disabled";
++		};
++
+ 		pmi632_vib: vibrator@5700 {
+ 			compatible = "qcom,pmi632-vib";
+ 			reg = <0x5700>;
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index d525335bf..875b3dd5c 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -16,6 +16,7 @@
+ #include <dt-bindings/input/input.h>
+ #include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/leds/common.h>
+ #include <dt-bindings/media/video-interfaces.h>
+ #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+ #include <dt-bindings/sound/qcom,q6voice.h>
+@@ -886,6 +887,25 @@ &sdhc_2 {
+ 	status = "okay";
+ };
+ 
++/*
++ * Rear camera flash LED. The stock DT drives it through the "switch 0"
++ * node with led-mask 3, i.e. both PMI632 flash channels (1 and 2) on one
++ * LED. Limits (torch 500 mA, flash 1000 mA default, 1.28 s timeout) are
++ * conservative choices; torch is verified, strobe is untested.
++ */
++&pmi632_flash {
++	status = "okay";
++
++	led-0 {
++		function = LED_FUNCTION_FLASH;
++		color = <LED_COLOR_ID_WHITE>;
++		led-sources = <1>, <2>;
++		led-max-microamp = <500000>;
++		flash-max-microamp = <1000000>;
++		flash-max-timeout-us = <1280000>;
++	};
++};
++
+ /*
+  * PMI632's second SPMI slave holds the LCDB, the panel's +/-5.5 V bias.
+  * The node merges with pmi632.dtsi's pmic@3 (which has no label).
+-- 
+2.53.0
+

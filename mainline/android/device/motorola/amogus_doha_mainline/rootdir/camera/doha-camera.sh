@@ -36,9 +36,21 @@ wait_for() {
 		n=$((n - 1)); sleep 0.2
 	done
 }
-sensor_bound() { [ -e /sys/bus/i2c/drivers/s5k2x5/*-0010 ]; }
-# CAMSS makes the nodes of all its parts when the sensor has joined
-graph_complete() { [ -c /dev/media0 ] && grep -qs s5k2x5 /sys/class/video4linux/v4l-subdev*/name; }
+# The rear main camera (#347) only with persist.vendor.doha.camera.rear 1: CAMSS
+# waits for all its sensors, so a rear sensor that fails would take the working
+# front camera with it. Loading s5kgm1 and passing rear=1 is all it needs; CAMSS
+# also needs s5k2x5 then, which is loaded anyway.
+REAR=0
+[ "$(getprop persist.vendor.doha.camera.rear)" != 1 ] || REAR=1
+sensor_bound() {
+	[ -e /sys/bus/i2c/drivers/s5k2x5/*-0010 ] &&
+		{ [ $REAR = 0 ] || [ -e /sys/bus/i2c/drivers/s5kgm1/*-0010 ]; }
+}
+# CAMSS makes the nodes of all its parts when the sensors have joined
+graph_complete() {
+	[ -c /dev/media0 ] && grep -qs s5k2x5 /sys/class/video4linux/v4l-subdev*/name &&
+		{ [ $REAR = 0 ] || grep -qs s5kgm1 /sys/class/video4linux/v4l-subdev*/name; }
+}
 
 # set_marker: is it really on the disk? /data may be full.
 set_marker() {
@@ -90,12 +102,19 @@ esac
 [ -c /dev/video0 ] && [ -c /dev/video1 ] && [ ! -e /dev/video2 ] || die "unexpected video nodes"
 
 set_marker || { rm -f $MARKER; die "can't write $MARKER, so a hang would repeat at every boot"; }
-for m in v4l2-cci videobuf2-dma-sg i2c-qcom-cci qcom-camss s5k2x5; do
+mods="v4l2-cci videobuf2-dma-sg i2c-qcom-cci qcom-camss s5k2x5"
+[ $REAR = 0 ] || mods="$mods s5kgm1"
+for m in $mods; do
 	say "insmod $m"
 	insmod $M/$m.ko || die "insmod $m"
 done
 say "enabling the CCI (first register access)"
-insmod $M/motorola-doha-camera.ko || die "insmod motorola-doha-camera"
+if [ $REAR = 1 ]; then
+	say "with the rear camera"
+	insmod $M/motorola-doha-camera.ko rear=1 || die "insmod motorola-doha-camera rear=1"
+else
+	insmod $M/motorola-doha-camera.ko || die "insmod motorola-doha-camera"
+fi
 wait_for 5 sensor_bound || die "the sensor does not answer"
 say "enabling CAMSS"
 echo 1 > /sys/module/motorola_doha_camera/parameters/camss || die "enable CAMSS"

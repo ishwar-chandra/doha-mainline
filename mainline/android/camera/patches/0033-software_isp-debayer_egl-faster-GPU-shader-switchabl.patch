@@ -1,0 +1,344 @@
+From ffaeb42c9053cff84f5aa079f3d37df2a89e81c1 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 19 Dec 2026 15:18:07 +0000
+Subject: [PATCH] software_isp: debayer_egl: faster GPU shader, switchable
+
+On the phone (image p1221y) the GPU path took 36.3 ms a frame with
+1080p recording, 24.1 ms of it waiting for the GPU, so 27.3 fps. The
+fragment shader called pow() six times per pixel (three for the contrast
+S-curve, three for gamma) and did all its maths in full precision.
+
+- Contrast and gamma depend on one channel value only: look them up in
+  a 4096 x 1 8-bit texture (GL_LINEAR), rebuilt when gamma or
+  contrastExp change. The output is 8 bit anyway.
+- The colour maths after the demosaic (black level, lens shading,
+  white balance, colour matrix) is declared mediump, as the raw bytes
+  have 8 bits and the output 8. Byte positions and texture
+  coordinates stay highp.
+- The CPU statistics (every 4th frame, 8.4 ms a frame on average, which
+  used to run while the GPU drew) read the middle half of the picture
+  in each direction, a quarter of the pixels.
+
+LIBCAMERA_GPU_FAST=0 keeps the old shader and the full statistics
+window. The HAL sets it from persist.vendor.doha.camera.gpu_isp_fast=0
+so the two can be compared on the phone with one restart.
+---
+ src/android/camera_hal_manager.cpp         | 16 ++++++
+ src/libcamera/shaders/bayer_1x_packed.frag | 48 ++++++++++++++++----
+ src/libcamera/software_isp/debayer_egl.cpp | 53 +++++++++++++++++++++-
+ src/libcamera/software_isp/debayer_egl.h   | 13 ++++++
+ 4 files changed, 118 insertions(+), 11 deletions(-)
+
+diff --git a/src/android/camera_hal_manager.cpp b/src/android/camera_hal_manager.cpp
+index c69e18d..bf57e7e 100644
+--- a/src/android/camera_hal_manager.cpp
++++ b/src/android/camera_hal_manager.cpp
+@@ -65,6 +65,22 @@ int CameraHalManager::init()
+ 		LOG(HAL, Info) << "Software ISP on the " << (gpu ? "GPU" : "CPU");
+ 	}
+ 
++	/*
++	 * The faster GPU shader (lookup texture for contrast and gamma, half
++	 * precision, statistics over the middle of the picture) is on, unless
++	 * persist.vendor.doha.camera.gpu_isp_fast is 0: the old shader, to
++	 * compare the two on the phone. A variable set by hand wins.
++	 */
++	const char *ispMode = getenv("LIBCAMERA_SOFTISP_MODE");
++	if (ispMode && !strcmp(ispMode, "gpu") && !getenv("LIBCAMERA_GPU_FAST")) {
++		char value[PROP_VALUE_MAX] = "";
++		__system_property_get("persist.vendor.doha.camera.gpu_isp_fast", value);
++		if (!strcmp(value, "0")) {
++			setenv("LIBCAMERA_GPU_FAST", "0", 1);
++			LOG(HAL, Info) << "GPU ISP: old shader";
++		}
++	}
++
+ 	cameraManager_ = std::make_unique<CameraManager>();
+ 
+ 	/*
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index 719cc9a..0518506 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -57,6 +57,18 @@ precision highp float;
+ #endif
+ 
+ 
++/*
++ * FAST_SHADER (doha_android#317): the colour maths after the demosaic runs in
++ * half precision (the raw bytes have 8 bits, the output 8 bits), and the
++ * contrast S-curve and gamma, which depend on one value only, come from a
++ * lookup texture. Byte positions and texture coordinates stay in highp.
++ */
++#if defined(FAST_SHADER)
++#define CP mediump
++#else
++#define CP highp
++#endif
++
+ varying vec2 textureOut;
+ 
+ /* the texture size in pixels */
+@@ -65,11 +77,14 @@ uniform vec2 tex_step;
+ uniform vec2 tex_bayer_first_red;
+ 
+ uniform sampler2D tex_y;
+-uniform vec3 awb;
+-uniform mat3 ccm;
+-uniform vec3 blacklevel;
++uniform CP vec3 awb;
++uniform CP mat3 ccm;
++uniform CP vec3 blacklevel;
+ uniform float gamma;
+ uniform float contrastExp;
++#if defined(FAST_SHADER)
++uniform sampler2D curve_tex;
++#endif
+ 
+ #if defined(APPLY_LSC)
+ uniform sampler2D lsc_tex;
+@@ -84,6 +99,7 @@ uniform sampler2D lsc_tex;
+ uniform vec3 fold;
+ #endif
+ 
++#if !defined(FAST_SHADER)
+ float apply_contrast(float value)
+ {
+ 	// Apply simple S-curve
+@@ -92,10 +108,11 @@ float apply_contrast(float value)
+ 	else
+ 		return 1.0 - 0.5 * pow((1.0 - value) / 0.5, contrastExp);
+ }
++#endif
+ 
+ void main(void)
+ {
+-	vec3 rgb;
++	CP vec3 rgb;
+ 
+ 	/*
+ 	 * center_bytes holds the coordinates of the MS byte of the pixel
+@@ -235,13 +252,13 @@ void main(void)
+ 	/* i: byte column -1, 0, +1; j: frame row -1, 0, +1 */
+ 	#define fetchf(i, j) texture2D(tex_y, vec2(fx[i] + fu[j], fv[j])).r
+ 
+-	float C = fetchf(1, 1);
+-	vec4 patterns = vec4(
++	CP float C = fetchf(1, 1);
++	CP vec4 patterns = vec4(
+ 		fetchf(1, 0),	/* A0: (0,-1) */
+ 		fetchf(0, 1),	/* B0: (-1,0) */
+ 		fetchf(0, 0),	/* D0: (-1,-1) */
+ 		fetchf(2, 0));	/* D1: (1,-1) */
+-	vec4 temp = vec4(
++	CP vec4 temp = vec4(
+ 		fetchf(1, 2),	/* A1: (0,1) */
+ 		fetchf(2, 1),	/* B1: (1,0) */
+ 		fetchf(2, 2),	/* D3: (1,1) */
+@@ -249,13 +266,13 @@ void main(void)
+ #else
+ 	#define fetch(x, y) texture2D(tex_y, vec2(x, y)).r
+ 
+-	float C = texture2D(tex_y, center_bytes).r;
+-	vec4 patterns = vec4(
++	CP float C = texture2D(tex_y, center_bytes).r;
++	CP vec4 patterns = vec4(
+ 		fetch(center_bytes.x, ycoords[0]),	/* A0: (0,-1) */
+ 		fetch(xcoords[0], center_bytes.y),	/* B0: (-1,0) */
+ 		fetch(xcoords[0], ycoords[0]),		/* D0: (-1,-1) */
+ 		fetch(xcoords[1], ycoords[0]));		/* D1: (1,-1) */
+-	vec4 temp = vec4(
++	CP vec4 temp = vec4(
+ 		fetch(center_bytes.x, ycoords[1]),	/* A1: (0,1) */
+ 		fetch(xcoords[1], center_bytes.y),	/* B1: (1,0) */
+ 		fetch(xcoords[1], ycoords[1]),		/* D3: (1,1) */
+@@ -300,12 +317,23 @@ void main(void)
+ 	 * contrastExp 0..2 contrast to 0..infinity; avoid actual infinity at tan(pi/2)
+ 	 */
+ 	rgb = clamp(rgb, 0.0, 1.0);
++#if defined(FAST_SHADER)
++	/*
++	 * Contrast and gamma in one lookup (4096 entries, GL_LINEAR, the
++	 * centres of the first and last texel at 0 and 1).
++	 */
++	rgb = rgb * (4095.0 / 4096.0) + (0.5 / 4096.0);
++	rgb = vec3(texture2D(curve_tex, vec2(rgb.r, 0.5)).r,
++		   texture2D(curve_tex, vec2(rgb.g, 0.5)).r,
++		   texture2D(curve_tex, vec2(rgb.b, 0.5)).r);
++#else
+ 	rgb.r = apply_contrast(rgb.r);
+ 	rgb.g = apply_contrast(rgb.g);
+ 	rgb.b = apply_contrast(rgb.b);
+ 
+ 	/* Apply gamma after colour correction */
+ 	rgb = pow(rgb, vec3(gamma));
++#endif
+ 
+ #if defined (SWAP_BLUE)
+ 	gl_FragColor = vec4(rgb.bgr, 1.0);
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index af343a6..3a1eac0 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -11,12 +11,14 @@
+ 
+ #include <algorithm>
+ #include <assert.h>
++#include <array>
+ #include <cmath>
+ #include <numeric>
+ #include <time.h>
+ #include <memory>
+ #include <span>
+ #include <stdlib.h>
++#include <string.h>
+ #include <string>
+ #include <tuple>
+ #include <utility>
+@@ -60,6 +62,8 @@ uint64_t nowNs()
+ DebayerEGL::DebayerEGL(std::unique_ptr<SwStatsCpu> stats, const CameraManager &cm, EGLDisplay display)
+ 	: Debayer(cm), stats_(std::move(stats)), egl_(display)
+ {
++	const char *fast = getenv("LIBCAMERA_GPU_FAST");
++	fast_ = !fast || strcmp(fast, "0");
+ }
+ 
+ DebayerEGL::~DebayerEGL()
+@@ -133,6 +137,7 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 
+ 	textureUniformLsc_ = glGetUniformLocation(programId_, "lsc_tex");
+ 	textureUniformFold_ = glGetUniformLocation(programId_, "fold");
++	textureUniformCurve_ = glGetUniformLocation(programId_, "curve_tex");
+ 
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+ 			    << " tex_y " << textureUniformBayerDataIn_
+@@ -198,6 +203,8 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 
+ 	if (lscEnabled_)
+ 		egl_.pushEnv(shaderEnv, "#define APPLY_LSC");
++	if (fast_)
++		egl_.pushEnv(shaderEnv, "#define FAST_SHADER");
+ 
+ 	/*
+ 	 * Tell shaders how to re-order output taking account of how the pixels
+@@ -407,7 +414,16 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	 * Don't pass x,y from window_ since process() already adjusts for it.
+-	 * But crop the window to 2/3 of its width and height for speedup.
++	 * The fast shader takes its statistics over the middle half of the
++	 * picture (the middle quarter of the area) for speedup. An odd offset
++	 * would flip the Bayer phase and packed raw may need x aligned, so x
++	 * and its width are multiples of 4, y and its height multiples of 2.
+ 	 */
+-	stats_->setWindow(Rectangle(window_.size()));
++	if (fast_)
++		stats_->setWindow(Rectangle((window_.width / 4) & ~3,
++					    (window_.height / 4) & ~1,
++					    (window_.width / 2) & ~3,
++					    (window_.height / 2) & ~1));
++	else
++		stats_->setWindow(Rectangle(window_.size()));
+ 
+ 	/*
+ 	 * Like the CPU debayer, an NV12 output of the whole frame can be asked
+@@ -583,6 +594,8 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	 * Gamma
+ 	 */
+ 	glUniform1f(gammaUniformDataIn_, params.gamma);
++	if (fast_ && eglImageCurve_)
++		updateCurve(params.gamma, params.contrastExp);
+ 	LOG(Debayer, Debug) << " gammaUniformDataIn_ " << gammaUniformDataIn_ << " data " << params.gamma;
+ 
+ 	/*
+@@ -594,6 +607,36 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	return;
+ }
+ 
++/*
++ * Contrast (the S-curve) and gamma only depend on the one channel value, so
++ * the shader looks both up in a 4096 x 1 texture of 8-bit entries (GL_LINEAR)
++ * instead of calling pow() six times per pixel. The table is rebuilt when
++ * the AGC changes gamma or contrastExp (rare; 4096 pow() calls). The output
++ * is 8 bit anyway: table rounding adds at most half a level, interpolation
++ * a little more at the dark end, where the curve is steepest.
++ */
++void DebayerEGL::updateCurve(float gamma, float contrastExp)
++{
++	if (gamma == curveGamma_ && contrastExp == curveContrast_)
++		return;
++
++	constexpr unsigned int kSize = 4096;
++	std::array<uint8_t, kSize> table;
++	for (unsigned int i = 0; i < kSize; i++) {
++		const float v = static_cast<float>(i) / (kSize - 1);
++		const float c = v < 0.5f
++					? 0.5f * std::pow(v / 0.5f, contrastExp)
++					: 1.0f - 0.5f * std::pow((1.0f - v) / 0.5f, contrastExp);
++		const float g = std::pow(std::clamp(c, 0.0f, 1.0f), gamma);
++		table[i] = static_cast<uint8_t>(std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f));
++	}
++
++	egl_.updateTexture2D(*eglImageCurve_, table.data());
++	glUniform1i(textureUniformCurve_, eglImageCurve_->texture_unit_uniform_id_);
++	curveGamma_ = gamma;
++	curveContrast_ = contrastExp;
++}
++
+ eGLImage *DebayerEGL::getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer)
+ {
+ 	const SharedFD &fd = input->planes()[0].fd;
+@@ -1015,6 +1058,7 @@ void DebayerEGL::logStageTimes(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t
+ 		<< "GPU ISP ms/frame over " << st.frames << " frames ("
+ 		<< st.uploads << " uploaded): input " << ms(st.input)
+ 		<< ", draw calls " << ms(st.submit)
++		<< (fast_ ? " (fast shader)" : " (old shader)")
+ 		<< ", stats " << ms(st.stats)
+ 		<< ", GPU wait " << ms(st.wait)
+ 		<< ", output sync " << ms(st.outSync)
+@@ -1041,6 +1085,12 @@ int DebayerEGL::start()
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+ 
++	curveGamma_ = curveContrast_ = -1.0f;
++	if (fast_) {
++		eglImageCurve_.emplace(GL_LUMINANCE, 4096, 1, 4096, GL_TEXTURE6, 6);
++		egl_.createTexture2D(*eglImageCurve_, nullptr, GL_LINEAR);
++	}
++
+ 	if (lscEnabled_) {
+ 		constexpr unsigned int gridSize = DebayerParams::kLscGridSize;
+ 		constexpr unsigned int stride = gridSize * DebayerParams::kLscBytesPerCell;
+@@ -1062,6 +1112,7 @@ void DebayerEGL::stop()
+ 	eglImageInCache_.clear();
+ 
+ 	eglImageLscLookup_.reset();
++	eglImageCurve_.reset();
+ 	lscLutVersion_.reset();
+ 
+ 	if (programId_)
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 96449fd..49b692c 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -120,6 +120,19 @@ private:
+ 	std::optional<eGLImage> eglImageLscLookup_;
+ 	std::optional<uint64_t> lscLutVersion_;
+ 
++	/*
++	 * The faster shader (doha_android#317): contrast and gamma as one
++	 * lookup texture instead of six pow() per pixel, the colour maths in
++	 * half precision, statistics over the middle of the picture only.
++	 * LIBCAMERA_GPU_FAST=0 selects the old shader and window.
++	 */
++	bool fast_ = true;
++	std::optional<eGLImage> eglImageCurve_;
++	GLint textureUniformCurve_ = -1;
++	float curveGamma_ = -1.0f;
++	float curveContrast_ = -1.0f;
++	void updateCurve(float gamma, float contrastExp);
++
+ 	/* Shader parameters */
+ 	float firstRed_x_;
+ 	float firstRed_y_;
+-- 
+2.53.0
+

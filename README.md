@@ -12,14 +12,14 @@ are replaced by `<test-unit>` (XT2019-1, Tianma FT8719 panel with FocalTech
 touch, FPC fingerprint) and `<himax-unit>` (Dongshan HX83112A panel with Himax
 touch).
 
-## Where things stand (2026-12-18)
+## Where things stand (2026-12-21)
 
-This snapshot goes with our image p1221z. The pinned radio service is newer
+This snapshot goes with our image p253k (rear camera, flashlight). The pinned radio service is newer
 than any image (it was tested on the PC only, see below). Reached, on the
 Tianma/FocalTech unit:
 
-- Kernel: mainline with 174 patches (`mainline/patches/`; 173 in this copy,
-  0158 is private, see the camera below): SM6125 interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632 charger,
+- Kernel: mainline with 195 patches (`mainline/patches/`; 193 in this copy,
+  0158 and 0196 are private, see the camera below): SM6125 interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632 charger,
   remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, CPU idle states, microphones,
   call audio (the q6voice series by its upstream authors), and more.
 - Android boots to the home screen: SurfaceFlinger on drm_hwcomposer, Mesa
@@ -53,6 +53,27 @@ Tianma/FocalTech unit:
   (patch 0158) are the vendor's tuning and aren't published, so this copy
   sets `persist.vendor.doha.camera=0` and leaves `s5k2x5.ko` out. The
   scripts in `mainline/camera/` need that driver too.
+- The rear main camera (Samsung S5KGM1, 12 MP) works in Android on one unit
+  (image p253k, `rear=1` loaded by hand, `CAMERA.md` C4): Aperture takes
+  photos (2000x1500 JPEG) and 1080p video through the hardware encoder, at
+  19.4 fps because the CPU software ISP is the limit. Colours and lens shading
+  aren't calibrated, and there is no autofocus (the actuator isn't
+  described). Its register settings (patch 0196) are private too, so this
+  copy leaves `s5kgm1.ko` out as well. Camera ids swap between boots; the
+  facing is right.
+- The rear flashlight: the quick-settings tile switches the LED on and off
+  through the camera HAL (p253k). Flash mode (strobe) is untested.
+- Bluetooth survived 20 of 20 forced suspend cycles (image p331g, patches
+  0184-0188). With the Wi-Fi patches 0176/0177, a natural sleep run (cable out,
+  Wi-Fi on, Bluetooth off, 105 min, image p1219w) had 34 suspends, no WLAN
+  firmware assert and no modem restart; the same network without the patches
+  asserted after about 520 s of sleep (`WIFI.md`, `SLEEP.md`). One network,
+  one unit.
+- The PMI632 battery current is read from the gauge with the right sign
+  (p302r, `PMI632-CHARGER.md`). A battery level from the gauge (patches 0200,
+  0201, image p302t) ran with the cable in: 96 % at boot, it followed a CPU
+  load test sensibly. Not tested on battery, and the phone still doesn't
+  charge under mainline.
 - Hardware H.264 encoding through Venus (p1221u): 1080p recordings at
   29.9 fps with the codec service at 18 % CPU instead of 272 % (`VIDEO.md`).
 
@@ -105,14 +126,13 @@ ran on the phone (`ANDROID-USERSPACE.md` section 24).
 Open (rough order of the work):
 
 - Headset jack (WCD937x), VoLTE/IMS
-- Charging from Android, battery fuel gauge (PMI632 QG), thermal, suspend and
-  battery drain
+- Charging from Android, the battery level from the PMI632 QG gauge (only tried with the cable in), thermal, suspend and battery drain
 - GNSS and haptics (open HALs are in the tree; the docs here record no
   working result on the phone yet)
-- NFC, notification LED, camera flash
+- NFC, notification LED, flash (strobe) mode
 - Fingerprint and hardware KeyMint (needs the TrustZone path)
-- The three rear cameras (desk study in `REAR-CAMERAS.md`), colour
-  calibration of the front camera
+- The other two rear cameras (desk study in `REAR-CAMERAS.md`), rear autofocus,
+  colour calibration of both working cameras
 - **HX83112A (Himax) panel and touch: written, but never tested on Android**,
   because our only Himax phone is a borrowed daily-use phone
 - SELinux enforcing by default, packaging/OTA (plan in `PACKAGING.md`)

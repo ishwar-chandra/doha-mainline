@@ -112,8 +112,12 @@ for f in \
 	vendor/lib64/libcamera/ipa/ipa_softisp.so \
 	vendor/etc/libcamera/configuration.yaml \
 	vendor/etc/libcamera/ipa/softisp/s5k2x5.yaml \
+	vendor/etc/libcamera/ipa/softisp/s5kgm1.yaml \
+	vendor/etc/libcamera/ipa-nocolour/softisp/s5kgm1.yaml \
 	vendor/etc/media_profiles_V1_0.xml \
 	vendor/etc/permissions/doha-camera-features.xml \
+	vendor/etc/doha-camera/features-0.xml \
+	vendor/etc/doha-camera/features-1.xml \
 	vendor/bin/doha-camera \
 	vendor/etc/init/doha-camera.rc \
 	vendor/lib/modules/doha-camera/kernel-build-id \
@@ -130,8 +134,8 @@ for f in \
 done
 # The camera (#239) can be turned off, and nothing loads its modules at boot:
 # wrong register accesses hang the phone.
-# Public copy: s5k2x5.ko needs patch 0158, which is not in this repository,
-# so the camera is off (=0) and the module isn't checked for above.
+# Public copy: s5k2x5.ko and s5kgm1.ko need patches 0158 and 0196, which are not in this repository,
+# so the camera is off (=0) and the modules are not checked for above.
 grep -qx 'persist.vendor.doha.camera=0' "$product/vendor/build.prop" ||
 	{ echo "vendor/build.prop lacks persist.vendor.doha.camera"; missing=1; }
 # What the provider needs to register, or init restarts it forever

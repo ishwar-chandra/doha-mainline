@@ -36,3 +36,8 @@ get_prop(hal_camera_default, vendor_doha_camera_switch_prop)
 # come when Mesa starts (5 per stream start on p1221w), not per frame. Only
 # the log noise goes, as Cuttlefish does for its composer.
 dontaudit hal_camera_default default_prop:file read;
+
+# Torch (#253): the HAL's set_torch_mode writes the brightness of the rear
+# flash LED, /sys/class/leds/white:flash/brightness, and nothing else of the LEDs.
+allow hal_camera_default sysfs_leds:dir search;
+allow hal_camera_default sysfs_leds:file rw_file_perms;

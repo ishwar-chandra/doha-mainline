@@ -1,0 +1,785 @@
+From 97262ad6d7b33f00729d3937f9ff798afc6a4569 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 07:28:14 +0000
+Subject: [PATCH 197/199] media: i2c: add a driver for the Samsung S5KGM1
+
+The rear main camera of the Motorola Moto G8 Plus (doha_android#347).
+One mode, the only one the stock camera software used: 4000x3000 RAW10,
+2x2 binned from the 48 MP quad Bayer array, 4 lanes, 30 fps. Exposure,
+analogue gain, vertical blanking and the test pattern work as in the
+S5K2X5 driver, whose code this is.
+
+Observed (docs/clean-room/camera-raw-rear.md): chip ID 0x08d1 at 0x0000,
+the power sequence (reset low, analogue, digital and I/O supplies, reset
+released, MCLK at 24 MHz; off in the reverse order), the frame and line
+length, and the register tables.
+
+Derived, not known:
+- the link frequency, 600 MHz, from the output PLL the same way as for
+  the S5K2X5. It is also the only candidate rate that carries a line in
+  time and is within the D-PHY's range;
+- the pixel rate, 482 MHz, from the video timing PLL, which gives 30 fps;
+- the Bayer order (GRBG, as on the S5K2X5), the gain step (1/32), the
+  exposure margin and the test pattern register (MIPI CCS 0x0600);
+- the pixel array size around the mode's window.
+
+The register settings are in s5kgm1-regs.h, which must not be
+published; this commit contains none of them. The focus actuator (a
+DW9767) is not part of this.
+
+Not tested on hardware yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/Kconfig  |  10 +
+ drivers/media/i2c/Makefile |   1 +
+ drivers/media/i2c/s5kgm1.c | 704 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 715 insertions(+)
+ create mode 100644 drivers/media/i2c/s5kgm1.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index ec4e291c8..dcb3bb2c4 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -868,6 +868,16 @@ config VIDEO_S5K2X5
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called s5k2x5.
+ 
++config VIDEO_S5KGM1
++	tristate "Samsung S5KGM1 sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a V4L2 sensor driver for Samsung S5KGM1 48MP raw
++	  camera sensor. It supports one mode: 4000x3000, 10 bits, binned.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called s5kgm1.
++
+ config VIDEO_S5KJN1
+ 	tristate "Samsung S5KJN1 sensor support"
+ 	select V4L2_CCI_I2C
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 9e168c3dd..8153f353c 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -137,6 +137,7 @@ obj-$(CONFIG_VIDEO_S5K3M5) += s5k3m5.o
+ obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
+ obj-$(CONFIG_VIDEO_S5K6A3) += s5k6a3.o
+ obj-$(CONFIG_VIDEO_S5K2X5) += s5k2x5.o
++obj-$(CONFIG_VIDEO_S5KGM1) += s5kgm1.o
+ obj-$(CONFIG_VIDEO_S5KJN1) += s5kjn1.o
+ obj-$(CONFIG_VIDEO_S5KJN5) += s5kjn5.o
+ obj-$(CONFIG_VIDEO_SAA6588) += saa6588.o
+diff --git a/drivers/media/i2c/s5kgm1.c b/drivers/media/i2c/s5kgm1.c
+new file mode 100644
+index 000000000..e474f4c2d
+--- /dev/null
++++ b/drivers/media/i2c/s5kgm1.c
+@@ -0,0 +1,704 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung S5KGM1 image sensor
++ *
++ * Copyright (C) 2026 Christiaan <christiaan@baartse.nl>
++ *
++ * The structure follows the S5KJN1 driver:
++ * Copyright (c) 2025 Linaro Ltd
++ *
++ * There is no public datasheet. The power sequence, the register settings and
++ * the ranges below were observed on a phone running its stock software; the
++ * registers at 0x0000 to 0x0fff look like those of MIPI CCS. The code is that
++ * of the S5K2X5 driver, which works the same way.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <linux/units.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++
++#include "s5kgm1-regs.h"
++
++#define S5KGM1_MCLK_FREQ		(24 * HZ_PER_MHZ)
++#define S5KGM1_DATA_LANES		4
++
++/*
++ * Derived from the PLL settings, not measured, the same way as for the
++ * S5K2X5: the output PLL's rate, 24 MHz / 3 * 150 = 1200 MHz, taken as the
++ * data rate of a lane, so half of that as the link frequency. It is also the
++ * only one of 600, 1200 and 2400 Mbit/s per lane that both carries a line of
++ * the mode in time (at least 960 Mbit/s) and is within the D-PHY's range.
++ */
++#define S5KGM1_LINK_FREQ		(600ULL * HZ_PER_MHZ)
++
++/*
++ * Pixels read from the array per second: the video timing PLL,
++ * 24 MHz / 6 * 241 / 8, times four. Not measured; with the default frame and
++ * line length it gives 30 fps, the stock software's frame rate.
++ */
++#define S5KGM1_PIXEL_RATE		(482ULL * HZ_PER_MHZ)
++
++#define S5KGM1_REG_CHIP_ID		CCI_REG16(0x0000)
++#define S5KGM1_CHIP_ID			0x08d1
++
++#define S5KGM1_REG_CTRL_MODE		CCI_REG8(0x0100)
++#define S5KGM1_MODE_STREAMING		BIT(0)
++
++#define S5KGM1_REG_EXPOSURE		CCI_REG16(0x0202)
++#define S5KGM1_EXPOSURE_MIN		8
++#define S5KGM1_EXPOSURE_MARGIN		8
++/* Our choice, about 10 ms; the stock software used 1253 to 1918 in the dark */
++#define S5KGM1_EXPOSURE_DEFAULT		1000
++
++/*
++ * In steps of 1/32, assumed as on the S5K2X5. The stock software used 2x to
++ * 4.8x, in a dark room.
++ */
++#define S5KGM1_REG_AGAIN		CCI_REG16(0x0204)
++#define S5KGM1_AGAIN_MIN		0x20
++#define S5KGM1_AGAIN_MAX		0x200
++
++#define S5KGM1_REG_VTS			CCI_REG16(0x0340)
++#define S5KGM1_VTS_MAX			0xffff
++
++/* The CCS register, as on the S5K2X5; not tried on this sensor yet */
++#define S5KGM1_REG_TEST_PATTERN		CCI_REG16(0x0600)
++
++#define S5KGM1_WIDTH			4000
++#define S5KGM1_HEIGHT			3000
++
++/*
++ * The mode's window starts at (8, 8) and is 4000x3000, in units of the 2x2
++ * binned quad Bayer array; in pixels that is 8000x6000 from (16, 16). How far
++ * the array goes on the other sides isn't known; the same margin is assumed.
++ */
++#define S5KGM1_NATIVE_WIDTH		8032
++#define S5KGM1_NATIVE_HEIGHT		6032
++#define S5KGM1_CROP_LEFT		16
++#define S5KGM1_CROP_TOP			16
++#define S5KGM1_CROP_WIDTH		8000
++#define S5KGM1_CROP_HEIGHT		6000
++
++/*
++ * Not known: the stock software doesn't say. GRBG as on the S5K2X5, to be
++ * checked with the colour bar test pattern.
++ */
++#define S5KGM1_MBUS_CODE		MEDIA_BUS_FMT_SGRBG10_1X10
++
++#define to_s5kgm1(_sd)			container_of(_sd, struct s5kgm1, sd)
++
++static const s64 s5kgm1_link_freq_menu[] = {
++	S5KGM1_LINK_FREQ,
++};
++
++static const char * const s5kgm1_test_pattern_menu[] = {
++	"Disabled",
++	"Solid color",
++	"Color bars",
++	"Fade to grey color bars",
++	"PN9",
++};
++
++/* In the order in which they are switched on */
++static const char * const s5kgm1_supply_names[] = {
++	"vdda",		/* analogue */
++	"vddd",		/* digital core */
++	"vddio",	/* I/O */
++};
++
++struct s5kgm1 {
++	struct device *dev;
++	struct regmap *regmap;
++	struct clk *mclk;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(s5kgm1_supply_names)];
++
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct v4l2_ctrl *exposure;
++};
++
++static int s5kgm1_write_regs(struct s5kgm1 *s5kgm1,
++			     const struct s5kgm1_reg *regs, unsigned int num)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < num; i++) {
++		if (regs[i].addr == S5KGM1_DELAY_US) {
++			fsleep(regs[i].val);
++			continue;
++		}
++
++		ret = cci_write(s5kgm1->regmap, CCI_REG16(regs[i].addr),
++				regs[i].val, NULL);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int s5kgm1_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct s5kgm1 *s5kgm1 = container_of(ctrl->handler, struct s5kgm1,
++					     ctrl_handler);
++	int ret;
++
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		s64 max = S5KGM1_HEIGHT + ctrl->val - S5KGM1_EXPOSURE_MARGIN;
++
++		ret = __v4l2_ctrl_modify_range(s5kgm1->exposure,
++					       s5kgm1->exposure->minimum, max,
++					       s5kgm1->exposure->step,
++					       s5kgm1->exposure->default_value);
++		if (ret)
++			return ret;
++	}
++
++	/* Applied when the sensor starts to stream */
++	if (!pm_runtime_get_if_active(s5kgm1->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_VBLANK:
++		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_VTS,
++				ctrl->val + S5KGM1_HEIGHT, NULL);
++		break;
++	case V4L2_CID_EXPOSURE:
++		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_EXPOSURE,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_AGAIN,
++				ctrl->val, NULL);
++		break;
++	case V4L2_CID_TEST_PATTERN:
++		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_TEST_PATTERN,
++				ctrl->val, NULL);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	pm_runtime_put(s5kgm1->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops s5kgm1_ctrl_ops = {
++	.s_ctrl = s5kgm1_set_ctrl,
++};
++
++static int s5kgm1_init_controls(struct s5kgm1 *s5kgm1)
++{
++	struct v4l2_ctrl_handler *hdl = &s5kgm1->ctrl_handler;
++	struct v4l2_fwnode_device_properties props;
++	const s64 hblank = S5KGM1_HTS - S5KGM1_WIDTH;
++	const s64 vblank = S5KGM1_VTS - S5KGM1_HEIGHT;
++	struct v4l2_ctrl *ctrl;
++	int ret;
++
++	v4l2_ctrl_handler_init(hdl, 9);
++
++	ctrl = v4l2_ctrl_new_int_menu(hdl, &s5kgm1_ctrl_ops, V4L2_CID_LINK_FREQ,
++				      ARRAY_SIZE(s5kgm1_link_freq_menu) - 1, 0,
++				      s5kgm1_link_freq_menu);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops, V4L2_CID_PIXEL_RATE,
++			  S5KGM1_PIXEL_RATE, S5KGM1_PIXEL_RATE, 1,
++			  S5KGM1_PIXEL_RATE);
++
++	ctrl = v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops, V4L2_CID_HBLANK,
++				 hblank, hblank, 1, hblank);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	/* Before vblank, whose handler changes its range */
++	s5kgm1->exposure = v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops,
++					     V4L2_CID_EXPOSURE,
++					     S5KGM1_EXPOSURE_MIN,
++					     S5KGM1_VTS - S5KGM1_EXPOSURE_MARGIN,
++					     1, S5KGM1_EXPOSURE_DEFAULT);
++
++	v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops, V4L2_CID_VBLANK, vblank,
++			  S5KGM1_VTS_MAX - S5KGM1_HEIGHT, 1, vblank);
++
++	v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
++			  S5KGM1_AGAIN_MIN, S5KGM1_AGAIN_MAX, 1,
++			  S5KGM1_AGAIN_MIN);
++
++	v4l2_ctrl_new_std_menu_items(hdl, &s5kgm1_ctrl_ops,
++				     V4L2_CID_TEST_PATTERN,
++				     ARRAY_SIZE(s5kgm1_test_pattern_menu) - 1,
++				     0, 0, s5kgm1_test_pattern_menu);
++
++	ret = v4l2_fwnode_device_parse(s5kgm1->dev, &props);
++	if (ret)
++		goto error;
++
++	/* Also returns an error from any of the calls above */
++	ret = v4l2_ctrl_new_fwnode_properties(hdl, &s5kgm1_ctrl_ops, &props);
++	if (ret)
++		goto error;
++
++	s5kgm1->sd.ctrl_handler = hdl;
++
++	return 0;
++
++error:
++	v4l2_ctrl_handler_free(hdl);
++
++	return ret;
++}
++
++static int s5kgm1_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state, u32 pad,
++				 u64 streams_mask)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(s5kgm1->dev);
++	if (ret)
++		return ret;
++
++	/* About 1000 single writes */
++	ret = s5kgm1_write_regs(s5kgm1, s5kgm1_init_regs,
++				ARRAY_SIZE(s5kgm1_init_regs));
++	if (ret)
++		goto error;
++
++	ret = s5kgm1_write_regs(s5kgm1, s5kgm1_mode_4000x3000_regs,
++				ARRAY_SIZE(s5kgm1_mode_4000x3000_regs));
++	if (ret)
++		goto error;
++
++	ret = __v4l2_ctrl_handler_setup(s5kgm1->sd.ctrl_handler);
++	if (ret)
++		goto error;
++
++	ret = cci_write(s5kgm1->regmap, S5KGM1_REG_CTRL_MODE,
++			S5KGM1_MODE_STREAMING, NULL);
++	if (ret)
++		goto error;
++
++	return 0;
++
++error:
++	dev_err(s5kgm1->dev, "failed to start streaming: %d\n", ret);
++	pm_runtime_put_autosuspend(s5kgm1->dev);
++
++	return ret;
++}
++
++static int s5kgm1_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state, u32 pad,
++				  u64 streams_mask)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++	int ret;
++
++	ret = cci_write(s5kgm1->regmap, S5KGM1_REG_CTRL_MODE, 0, NULL);
++	if (ret)
++		dev_err(s5kgm1->dev, "failed to stop streaming: %d\n", ret);
++
++	pm_runtime_put_autosuspend(s5kgm1->dev);
++
++	return ret;
++}
++
++static void s5kgm1_fill_format(struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->code = S5KGM1_MBUS_CODE;
++	fmt->width = S5KGM1_WIDTH;
++	fmt->height = S5KGM1_HEIGHT;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++/* There is only one format, so setting it is the same as getting it */
++static int s5kgm1_set_fmt(struct v4l2_subdev *sd,
++			  const struct v4l2_subdev_client_info *ci,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *fmt)
++{
++	return v4l2_subdev_get_fmt(sd, state, fmt);
++}
++
++static int s5kgm1_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = S5KGM1_MBUS_CODE;
++
++	return 0;
++}
++
++static int s5kgm1_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index > 0 || fse->code != S5KGM1_MBUS_CODE)
++		return -EINVAL;
++
++	fse->min_width = S5KGM1_WIDTH;
++	fse->max_width = S5KGM1_WIDTH;
++	fse->min_height = S5KGM1_HEIGHT;
++	fse->max_height = S5KGM1_HEIGHT;
++
++	return 0;
++}
++
++/* Fixed, as there is only one mode */
++static int s5kgm1_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = S5KGM1_NATIVE_WIDTH;
++		sel->r.height = S5KGM1_NATIVE_HEIGHT;
++		return 0;
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		sel->r.left = S5KGM1_CROP_LEFT;
++		sel->r.top = S5KGM1_CROP_TOP;
++		sel->r.width = S5KGM1_CROP_WIDTH;
++		sel->r.height = S5KGM1_CROP_HEIGHT;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int s5kgm1_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	s5kgm1_fill_format(v4l2_subdev_state_get_format(state, 0));
++
++	return 0;
++}
++
++static const struct v4l2_subdev_video_ops s5kgm1_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops s5kgm1_pad_ops = {
++	.set_fmt = s5kgm1_set_fmt,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.get_selection = s5kgm1_get_selection,
++	.enum_mbus_code = s5kgm1_enum_mbus_code,
++	.enum_frame_size = s5kgm1_enum_frame_size,
++	.enable_streams = s5kgm1_enable_streams,
++	.disable_streams = s5kgm1_disable_streams,
++};
++
++static const struct v4l2_subdev_ops s5kgm1_subdev_ops = {
++	.video = &s5kgm1_video_ops,
++	.pad = &s5kgm1_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops s5kgm1_internal_ops = {
++	.init_state = s5kgm1_init_state,
++};
++
++static const struct media_entity_operations s5kgm1_entity_ops = {
++	.link_validate = v4l2_subdev_link_validate,
++};
++
++static int s5kgm1_identify(struct s5kgm1 *s5kgm1)
++{
++	u64 val;
++	int ret;
++
++	ret = cci_read(s5kgm1->regmap, S5KGM1_REG_CHIP_ID, &val, NULL);
++	if (ret)
++		return dev_err_probe(s5kgm1->dev, ret,
++				     "failed to read the chip ID\n");
++
++	if (val != S5KGM1_CHIP_ID)
++		return dev_err_probe(s5kgm1->dev, -ENODEV,
++				     "chip ID %#06llx, expected %#06x\n",
++				     val, S5KGM1_CHIP_ID);
++
++	dev_info(s5kgm1->dev, "chip ID %#06llx\n", val);
++
++	return 0;
++}
++
++static int s5kgm1_check_hwcfg(struct s5kgm1 *s5kgm1)
++{
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	struct fwnode_handle *ep;
++	unsigned long bitmap;
++	int ret;
++
++	ep = fwnode_graph_get_next_endpoint(dev_fwnode(s5kgm1->dev), NULL);
++	if (!ep)
++		return -EINVAL;
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
++	fwnode_handle_put(ep);
++	if (ret)
++		return ret;
++
++	if (bus_cfg.bus.mipi_csi2.num_data_lanes != S5KGM1_DATA_LANES) {
++		dev_err(s5kgm1->dev, "%u data lanes not supported\n",
++			bus_cfg.bus.mipi_csi2.num_data_lanes);
++		ret = -EINVAL;
++		goto out;
++	}
++
++	ret = v4l2_link_freq_to_bitmap(s5kgm1->dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       s5kgm1_link_freq_menu,
++				       ARRAY_SIZE(s5kgm1_link_freq_menu),
++				       &bitmap);
++out:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++
++	return ret;
++}
++
++static int s5kgm1_power_on(struct device *dev)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(dev_get_drvdata(dev));
++	unsigned int i;
++	int ret;
++
++	gpiod_set_value_cansleep(s5kgm1->reset_gpio, 1);
++	fsleep(1000);
++
++	/* One by one: the bulk helper does not keep an order */
++	for (i = 0; i < ARRAY_SIZE(s5kgm1->supplies); i++) {
++		ret = regulator_enable(s5kgm1->supplies[i].consumer);
++		if (ret) {
++			dev_err(dev, "failed to enable %s: %d\n",
++				s5kgm1->supplies[i].supply, ret);
++			goto disable;
++		}
++	}
++	fsleep(1000);
++
++	/* The stock software waits 1 ms here; the S5K2X5's 5 ms do no harm */
++	gpiod_set_value_cansleep(s5kgm1->reset_gpio, 0);
++	fsleep(5000);
++
++	ret = clk_prepare_enable(s5kgm1->mclk);
++	if (ret) {
++		dev_err(dev, "failed to enable MCLK: %d\n", ret);
++		gpiod_set_value_cansleep(s5kgm1->reset_gpio, 1);
++		goto disable;
++	}
++	fsleep(1000);
++
++	return 0;
++
++disable:
++	while (i--)
++		regulator_disable(s5kgm1->supplies[i].consumer);
++
++	return ret;
++}
++
++static int s5kgm1_power_off(struct device *dev)
++{
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(dev_get_drvdata(dev));
++
++	clk_disable_unprepare(s5kgm1->mclk);
++
++	gpiod_set_value_cansleep(s5kgm1->reset_gpio, 1);
++	fsleep(1000);
++
++	/* In the reverse order, as the stock software does */
++	regulator_disable(s5kgm1->supplies[2].consumer);
++	regulator_disable(s5kgm1->supplies[1].consumer);
++	regulator_disable(s5kgm1->supplies[0].consumer);
++
++	return 0;
++}
++
++static int s5kgm1_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct s5kgm1 *s5kgm1;
++	unsigned long freq;
++	unsigned int i;
++	int ret;
++
++	s5kgm1 = devm_kzalloc_obj(dev, *s5kgm1);
++	if (!s5kgm1)
++		return -ENOMEM;
++
++	s5kgm1->dev = dev;
++	v4l2_i2c_subdev_init(&s5kgm1->sd, client, &s5kgm1_subdev_ops);
++
++	s5kgm1->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(s5kgm1->regmap))
++		return dev_err_probe(dev, PTR_ERR(s5kgm1->regmap),
++				     "failed to init the register map\n");
++
++	s5kgm1->mclk = devm_v4l2_sensor_clk_get(dev, NULL);
++	if (IS_ERR(s5kgm1->mclk))
++		return dev_err_probe(dev, PTR_ERR(s5kgm1->mclk),
++				     "failed to get MCLK\n");
++
++	freq = clk_get_rate(s5kgm1->mclk);
++	if (freq != S5KGM1_MCLK_FREQ)
++		return dev_err_probe(dev, -EINVAL,
++				     "MCLK rate %lu is not supported\n", freq);
++
++	ret = s5kgm1_check_hwcfg(s5kgm1);
++	if (ret)
++		return dev_err_probe(dev, ret, "invalid endpoint\n");
++
++	s5kgm1->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(s5kgm1->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(s5kgm1->reset_gpio),
++				     "failed to get the reset GPIO\n");
++
++	for (i = 0; i < ARRAY_SIZE(s5kgm1->supplies); i++)
++		s5kgm1->supplies[i].supply = s5kgm1_supply_names[i];
++
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(s5kgm1->supplies),
++				      s5kgm1->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get the supplies\n");
++
++	ret = s5kgm1_power_on(dev);
++	if (ret)
++		return ret;
++
++	ret = s5kgm1_identify(s5kgm1);
++	if (ret)
++		goto power_off;
++
++	ret = s5kgm1_init_controls(s5kgm1);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to init the controls\n");
++		goto power_off;
++	}
++
++	s5kgm1->sd.state_lock = s5kgm1->ctrl_handler.lock;
++	s5kgm1->sd.internal_ops = &s5kgm1_internal_ops;
++	s5kgm1->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	s5kgm1->sd.entity.ops = &s5kgm1_entity_ops;
++	s5kgm1->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	s5kgm1->pad.flags = MEDIA_PAD_FL_SOURCE;
++
++	ret = media_entity_pads_init(&s5kgm1->sd.entity, 1, &s5kgm1->pad);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to init the media pad\n");
++		goto free_ctrls;
++	}
++
++	ret = v4l2_subdev_init_finalize(&s5kgm1->sd);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to init the subdev state\n");
++		goto entity_cleanup;
++	}
++
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++	pm_runtime_set_autosuspend_delay(dev, 1000);
++	pm_runtime_use_autosuspend(dev);
++
++	ret = v4l2_async_register_subdev_sensor(&s5kgm1->sd);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register the subdev\n");
++		goto subdev_cleanup;
++	}
++
++	pm_runtime_idle(dev);
++
++	return 0;
++
++subdev_cleanup:
++	v4l2_subdev_cleanup(&s5kgm1->sd);
++	pm_runtime_dont_use_autosuspend(dev);
++	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
++entity_cleanup:
++	media_entity_cleanup(&s5kgm1->sd.entity);
++free_ctrls:
++	v4l2_ctrl_handler_free(&s5kgm1->ctrl_handler);
++power_off:
++	s5kgm1_power_off(dev);
++
++	return ret;
++}
++
++static void s5kgm1_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(sd->ctrl_handler);
++
++	pm_runtime_dont_use_autosuspend(s5kgm1->dev);
++	pm_runtime_disable(s5kgm1->dev);
++	if (!pm_runtime_status_suspended(s5kgm1->dev)) {
++		s5kgm1_power_off(s5kgm1->dev);
++		pm_runtime_set_suspended(s5kgm1->dev);
++	}
++}
++
++/*
++ * System sleep also goes through these, so it powers a streaming sensor off
++ * and leaves it in standby afterwards. As with other sensor drivers, the
++ * stream isn't restarted: userspace must stop it and start it again.
++ */
++static DEFINE_RUNTIME_DEV_PM_OPS(s5kgm1_pm_ops, s5kgm1_power_off,
++				 s5kgm1_power_on, NULL);
++
++static const struct of_device_id s5kgm1_of_match[] = {
++	{ .compatible = "samsung,s5kgm1" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, s5kgm1_of_match);
++
++static struct i2c_driver s5kgm1_i2c_driver = {
++	.driver = {
++		.name = "s5kgm1",
++		.pm = pm_ptr(&s5kgm1_pm_ops),
++		.of_match_table = s5kgm1_of_match,
++	},
++	.probe = s5kgm1_probe,
++	.remove = s5kgm1_remove,
++};
++
++module_i2c_driver(s5kgm1_i2c_driver);
++
++MODULE_AUTHOR("Christiaan <christiaan@baartse.nl>");
++MODULE_DESCRIPTION("Samsung S5KGM1 image sensor driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

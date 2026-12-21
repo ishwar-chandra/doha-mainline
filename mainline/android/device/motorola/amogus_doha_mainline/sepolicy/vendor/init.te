@@ -1,0 +1,5 @@
+# doha-camera.rc (#253) bind-mounts a features file over the one in
+# /vendor/etc/permissions. Files under /vendor/etc are labelled
+# vendor_configs_file (p253i: avc denied mounton on that type), and the
+# stock policy lets init mount only on vendor_file directories.
+allow init vendor_configs_file:file mounton;

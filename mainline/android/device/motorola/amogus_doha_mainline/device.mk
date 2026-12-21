@@ -601,13 +601,20 @@ PRODUCT_PACKAGES += vibrator-hal-open
 # persist.vendor.doha.camera is 0, and then init starts the provider.
 # setprop persist.vendor.doha.camera.gpu_isp 1 (as root, then restart the
 # provider) moves the software ISP to the GPU (#317, docs/mainline/GPU-ISP.md);
-# unset or 0 keeps it on the CPU.
+# unset or 0 keeps it on the CPU. persist.vendor.doha.camera.gpu_isp_fast 0
+# selects the GPU path's old shader (A/B comparison, same restart).
+# persist.vendor.doha.camera.ccm 1 or 0 forces the colour matrix on or off
+# (#239); unset: on with the GPU ISP, off with the CPU ISP.
+# persist.vendor.doha.camera.rear 1 (then reboot) also loads the rear main
+# camera (#347); unset or 0: front camera only.
 PRODUCT_PACKAGES += \
     android.hardware.camera.provider-V1-libcamera-service \
     camera.libcamera \
     ipa_softisp \
     libcamera-s5k2x5.yaml \
-    doha-camera
+    libcamera-s5kgm1.yaml \
+    doha-camera \
+    doha-camera-features.xml
 PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.camera=libcamera \
     persist.vendor.doha.camera=0
@@ -621,4 +628,5 @@ PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/camera/doha-camera.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-camera.rc \
     $(LOCAL_PATH)/rootdir/camera/configuration.yaml:$(TARGET_COPY_OUT_VENDOR)/etc/libcamera/configuration.yaml \
     $(LOCAL_PATH)/rootdir/camera/media_profiles_V1_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_profiles_V1_0.xml \
-    $(LOCAL_PATH)/rootdir/camera/doha-camera-features.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/doha-camera-features.xml
+    $(LOCAL_PATH)/rootdir/camera/doha-camera-features.xml:$(TARGET_COPY_OUT_VENDOR)/etc/doha-camera/features-0.xml \
+    $(LOCAL_PATH)/rootdir/camera/doha-camera-features-rear.xml:$(TARGET_COPY_OUT_VENDOR)/etc/doha-camera/features-1.xml

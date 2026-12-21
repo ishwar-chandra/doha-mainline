@@ -347,7 +347,7 @@ error: -1 (unknown)" and "failed to start vdev 0 ... -22".
   start-softap`, 2437 MHz 11ng-ht20) start without error. A station
   vdev fails in every phymode mac80211 tries: VHT80, HT40, HT20 and
   plain 11g on 2437 MHz (desktop test AP), VHT80 down to 11a on 5280 MHz
-  (the owner's network). ath10k's warnings are rate-limited, so a log
+  (a home network). ath10k's warnings are rate-limited, so a log
   can look as if the last, legacy attempt worked: it didn't.
 - **The order.** mac80211 assigns a station's channel context (ath10k
   starts the vdev there) before it adds the AP as a station (ath10k
@@ -392,7 +392,7 @@ AP's). The fix itself was first tried as `sta_peer_first` there.
 
 | check | result |
 |---|---|
-| owner's network after boot | connected, 5280 MHz VHT80 NSS 1, rx 130 Mbit/s (VHT-MCS 3), validated by Android's connectivity check |
+| home network after boot | connected, 5280 MHz VHT80 NSS 1, rx 130 Mbit/s (VHT-MCS 3), validated by Android's connectivity check |
 | Wi-Fi off/on, 3 cycles | reconnected after 6, 6 and 8 s, VHT80 each time |
 | desktop test AP (open, 2437 MHz HT20) | DHCP address after 12 s, ping to the host 5/5, rx MCS 3 |
 | soft AP (`cmd wifi start-softap`) | still starts and stops |
@@ -573,3 +573,62 @@ session was held, and the wakelock was released 60 s after disconnect.
 - Pending: the 10-minute idle check (suspend current and wake count over 10
   minutes with the helper armed and no host connected).
 - Only tested on the XT2019-1 test unit (WCN3950 firmware).
+
+### Wi-Fi after a modem restart (patch 0175, #328)
+
+After a modem restart taken with Wi-Fi off, turning Wi-Fi on used to fail
+with `failed to connect htt (-110)`: the firmware-ready event in state OFF
+left the SNOC recovery and crash-flush flags set, so `hif_start()` never
+re-enabled the copy-engine interrupts. Patch 0175 clears them, and on the
+test unit Wi-Fi now comes up cleanly after such a restart (run H3b). This
+does not fix the underlying problem in #328: the SoC resets when the modem
+stops and starts, and only the first modem restart after a cold boot does
+it. #328 is parked by the owner (2026-12-19) and stays open; the unproven
+second ath10k patch (keeping the MSA assigned across a restart) is left on
+the kernel branch `ssr-328` and not included here.
+
+### WoW like the vendor driver (patches 0176-0177, #256, run C passed)
+
+With doha-adbwifi armed on a home network, the WLAN firmware asserted
+8 s into a suspend (`wlan_ps_sta_health_monitor_timeout`, image p1222a)
+after three wakes for received action frames (WoW reason 38). Hypothesis
+H1 (`~/doha/mainline/m5-orchestration/research/256-wowlan-assert.md`): the
+firmware runs WoW in a configuration qcacld never gives it. Two patches
+bring ath10k closer, for `ATH10K_HW_WCN3990` (our WCN3950 included) only:
+
+- 0176: set `WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW` (0x20) in `WOW_ENABLE`, as
+  qcacld does for every system suspend;
+- 0177: send `WMI_WOW_SET_ACTION_WAKE_UP_CMDID` (0x13011) for each
+  connected STA at suspend with qcacld's system-suspend bitmap (spectrum,
+  QoS, public, SA query, protected dual public, WNM, WMM, FST and VHT may
+  wake; RRM, block ack and the rest are left to the firmware), and reset
+  it at resume.
+
+Both are checked against the 4.14 fw-api and qcacld sources (file:line in
+the commit messages); the 0176 commit message still says untested,
+but run C below passed on the phone. Image
+`p1219w-t7800-enforcing-adbkey` (kernel branch `wow-256`, p1222b's
+ramdisk) is for the WoW sleep runs on a home network.
+
+#### Run C result (2026-12-19): PASS
+
+Image `p1219w-t86400-enforcing-adbkey` (wow-256 patches 0176/0177 plus a
+24 h timer), run `p1219w-c-sleep`: WoW on, Bluetooth off, a home
+Wi-Fi, phone only (cable unplugged), `sleep-check.sh` from `sleep-256`
+(3c6dd43). Logs: `~/doha/mainline/logs/p1219w-c-sleep/`.
+
+- 19:36:35 to 21:22:01 (105 min): 34 suspends, 0 failed. Boottime advanced
+  6695 s, monotonic 461 s (357 s at the start), so the phone was awake only
+  about 104 s of the 105 min. Battery 85% at start and end.
+- No `firmware crashed`, no `wlan_ps_sta_health_monitor_timeout`, no modem
+  SSR in either dmesg. Wi-Fi was still connected with a DHCP address at
+  the end. The same network on p1222a (no patch) asserted after about 520 s
+  of sleep, so 0176/0177 fix the assert (H1 holds).
+- Wake reasons over the run (dmesg-now.txt, 47 wakes): 36
+  `WOW_REASON_UNSPECIFIED (-1)`, 8 reason 38 (action frames), 3
+  `PATTERN_MATCH_FOUND (9)`. No ath10k warnings or errors.
+- Open question: what wakes the host with `WOW_REASON_UNSPECIFIED`. It
+  does not hurt here (the awake time is tiny), but the firmware gives no
+  reason. Not yet investigated.
+- Not tested: other networks or APs, other doha variants, a run longer
+  than 105 min.

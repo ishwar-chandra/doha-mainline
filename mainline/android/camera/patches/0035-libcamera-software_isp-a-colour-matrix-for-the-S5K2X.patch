@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 18 Dec 2026 11:46:20 +0000
+Subject: [PATCH 35/36] libcamera: software_isp: a colour matrix for the S5K2X5
+
+The front camera of the Moto G8 Plus (doha_android#239) gave flat,
+washed-out colours: the software ISP only applied white balance gains
+and gamma. A sensor's raw RGB is not sRGB; its colour filters overlap,
+so without a colour correction matrix every colour comes out too grey.
+
+There is no calibration for this sensor and no colour chart to make
+one, and the vendor's tuning data can't be used. Borrow the 4640 K
+matrix of the IMX708 from Raspberry Pi's tuning file: a phone-class
+sensor with an IR cut filter, and one of the milder matrices there, so
+it amplifies noise less than most. Its rows sum to 1, so grey stays
+grey. One entry only, because the grey world AWB's colour temperature
+estimate from raw means is too rough to pick between matrices.
+
+On a PC, on frames recorded from the phone, the mean colour stays the
+same within 2 levels and the mean chroma rises by about 65 %. The CPU
+debayer then looks up a 3x3 matrix per pixel instead of a gain: it took
+1.7 to 1.9 times as long per output pixel.
+
+Lens shading is not added: the software ISP has an Lsc algorithm, but
+only the GPU debayer applies its table.
+---
+ src/ipa/softisp/data/s5k2x5.yaml | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/ipa/softisp/data/s5k2x5.yaml b/src/ipa/softisp/data/s5k2x5.yaml
+index e5d6d0a..d9cbc7b 100644
+--- a/src/ipa/softisp/data/s5k2x5.yaml
++++ b/src/ipa/softisp/data/s5k2x5.yaml
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: CC0-1.0
+-# Samsung S5K2X5. Not calibrated: no colour matrix and no lens shading table.
++# Samsung S5K2X5. Not calibrated: the colour matrix is borrowed from another
++# sensor, and there is no lens shading table (the CPU debayer can't apply
++# one at this version).
+ %YAML 1.1
+ ---
+ version: 1
+@@ -8,6 +10,20 @@ algorithms:
+       # 64 at 10 bits, as a 16-bit value
+       blackLevel: 4096
+   - Awb:
++  # Borrowed, not measured: the 4640 K matrix of the Sony IMX708 in
++  # src/ipa/rpi/pisp/data/imx708.json (Raspberry Pi Ltd, BSD-2-Clause).
++  # A phone-class sensor with an IR cut filter and one of the milder
++  # matrices there, so it amplifies noise less. Each row sums to 1, so
++  # grey stays grey and the AWB is not affected. One entry only: the grey
++  # world AWB's colour temperature comes from raw means, too rough to
++  # choose between matrices. Replace with a calibration from a colour
++  # chart (utils/tuning) when one is available.
++  - Ccm:
++      ccms:
++        - ct: 4640
++          ccm: [  1.52972, -0.35168, -0.17804,
++                 -0.28309,  1.67098, -0.38788,
++                  0.01695, -0.57209,  1.55515 ]
+   - Adjust:
+   - Agc:
+ ...
+-- 
+2.53.0
+

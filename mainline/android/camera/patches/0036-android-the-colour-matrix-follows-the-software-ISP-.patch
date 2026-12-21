@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 20 Dec 2026 10:32:27 +0000
+Subject: [PATCH 36/36] android: the colour matrix follows the software ISP,
+ switchable
+
+The colour matrix of 0035 costs the CPU debayer too much for 1080p at 30 fps
+(21.3 fps measured, p239a), but is free in the GPU shader. Give the HAL a property,
+persist.vendor.doha.camera.ccm (1 or 0; unset: on with the GPU ISP, off with
+the CPU ISP), and make it point libcamera at a tuning directory without the
+matrix when off (doha_android#239).
+---
+ Android.bp                                | 16 +++++++++++++++-
+ src/android/camera_hal_manager.cpp        | 27 ++++++++++++++++++++++
+ src/ipa/softisp/data/s5k2x5-nocolour.yaml | 16 ++++++++++++++++
+ 3 files changed, 58 insertions(+), 1 deletion(-)
+ create mode 100644 src/ipa/softisp/data/s5k2x5-nocolour.yaml
+
+diff --git a/Android.bp b/Android.bp
+index d773a0d..91b6030 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -129,7 +129,10 @@ cc_library_shared {
+         "libcamera-base",
+     ],
+     relative_install_path: "libcamera/ipa",
+-    required: ["libcamera-s5k2x5.yaml"],
++    required: [
++        "libcamera-s5k2x5.yaml",
++        "libcamera-s5k2x5-nocolour.yaml",
++    ],
+ }
+ 
+ prebuilt_etc {
+@@ -140,6 +143,17 @@ prebuilt_etc {
+     filename: "s5k2x5.yaml",
+ }
+ 
++// Same sensor without the colour matrix: the HAL points
++// LIBCAMERA_IPA_CONFIG_PATH at /vendor/etc/libcamera/ipa-nocolour when the
++// matrix is off (doha_android#239).
++prebuilt_etc {
++    name: "libcamera-s5k2x5-nocolour.yaml",
++    vendor: true,
++    src: "src/ipa/softisp/data/s5k2x5-nocolour.yaml",
++    sub_dir: "libcamera/ipa-nocolour/softisp",
++    filename: "s5k2x5.yaml",
++}
++
+ // What hw_get_module("camera") loads, with ro.hardware.camera=libcamera.
+ cc_library_shared {
+     name: "camera.libcamera",
+diff --git a/src/android/camera_hal_manager.cpp b/src/android/camera_hal_manager.cpp
+index 678c7da..e14aa3e 100644
+--- a/src/android/camera_hal_manager.cpp
++++ b/src/android/camera_hal_manager.cpp
+@@ -65,6 +65,33 @@ int CameraHalManager::init()
+ 		LOG(HAL, Info) << "Software ISP on the " << (gpu ? "GPU" : "CPU");
+ 	}
+ 
++	/*
++	 * The colour matrix (doha_android#239): persist.vendor.doha.camera.ccm
++	 * 1 or 0, unset follows the ISP: on with the GPU (the shader does it
++	 * for free), off with the CPU (it costs 1080p its 30 fps there). Off
++	 * means a tuning directory whose s5k2x5.yaml has no Ccm. A path set by
++	 * hand wins.
++	 *
++	 * LIBCAMERA_IPA_CONFIG_PATH replaces the whole search path, and the
++	 * ipa-nocolour directory holds only softisp/s5k2x5.yaml: another
++	 * sensor's tuning file would not be found there and fall back to the
++	 * defaults.
++	 */
++	if (!getenv("LIBCAMERA_IPA_CONFIG_PATH")) {
++		const char *mode = getenv("LIBCAMERA_SOFTISP_MODE");
++		char value[PROP_VALUE_MAX] = "";
++		__system_property_get("persist.vendor.doha.camera.ccm", value);
++		bool ccm = mode && !strcmp(mode, "gpu");
++		if (!strcmp(value, "1"))
++			ccm = true;
++		else if (!strcmp(value, "0"))
++			ccm = false;
++		if (!ccm)
++			setenv("LIBCAMERA_IPA_CONFIG_PATH",
++			       "/vendor/etc/libcamera/ipa-nocolour", 1);
++		LOG(HAL, Info) << "Colour matrix " << (ccm ? "on" : "off");
++	}
++
+ 	/*
+ 	 * The faster GPU shader (lookup texture for contrast and gamma, half
+ 	 * precision, statistics over the middle of the picture) is on, unless
+diff --git a/src/ipa/softisp/data/s5k2x5-nocolour.yaml b/src/ipa/softisp/data/s5k2x5-nocolour.yaml
+new file mode 100644
+index 0000000..c991c7f
+--- /dev/null
++++ b/src/ipa/softisp/data/s5k2x5-nocolour.yaml
+@@ -0,0 +1,16 @@
++# SPDX-License-Identifier: CC0-1.0
++# Samsung S5K2X5, without the colour matrix of s5k2x5.yaml. The Moto G8 Plus
++# HAL points libcamera here (as softisp/s5k2x5.yaml in another directory) when
++# the colour matrix is off: by default on the CPU software ISP, where the
++# matrix costs too much for 30 fps at 1080p (doha_android#239).
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++      # 64 at 10 bits, as a 16-bit value
++      blackLevel: 4096
++  - Awb:
++  - Adjust:
++  - Agc:
++...
+-- 
+2.53.0
+

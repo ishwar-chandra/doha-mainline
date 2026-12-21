@@ -1,0 +1,91 @@
+From c2c47a205a1ac62d7f00f9bdb52704413d65163f Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 19 Dec 2026 21:32:08 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: add the uart9 sleep pin state, pull
+ TX up and RTS down
+
+uart9 only had a default pin state. In system suspend geni drops the SE
+clocks and selects the sleep state, which didn't exist, so the pins stayed
+on the (unclocked) QUP function with TX and RTS unpulled. The WCN3950 can
+then see a break or noise on its UART RX for the whole suspend, which fits
+the first HCI command after the first s2idle never being answered (#331).
+
+Add a sleep state as qrb2210-rb1.dts and sc7180-trogdor do for WCN39xx:
+pins as GPIO, TX pulled up so the controller sees idle, RTS pulled down,
+CTS bus-hold, RX pulled up. Also take the default biases from downstream
+trinket-pinctrl.dtsi: TX pull-up, RTS pull-down.
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 37 +++++++++++++++++++++++++---
+ 1 file changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 48f7928f1..397ebf4f3 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -1082,14 +1082,14 @@ rts-pins {
+ 					pins = "gpio11";
+ 					function = "qup14";
+ 					drive-strength = <2>;
+-					bias-disable;
++					bias-pull-down;
+ 				};
+ 
+ 				tx-pins {
+ 					pins = "gpio12";
+ 					function = "qup14";
+ 					drive-strength = <2>;
+-					bias-disable;
++					bias-pull-up;
+ 				};
+ 
+ 				rx-pins {
+@@ -1100,6 +1100,36 @@ rx-pins {
+ 				};
+ 			};
+ 
++			qup_uart9_sleep: qup-uart9-sleep-state {
++				cts-pins {
++					pins = "gpio10";
++					function = "gpio";
++					drive-strength = <2>;
++					bias-bus-hold;
++				};
++
++				rts-pins {
++					pins = "gpio11";
++					function = "gpio";
++					drive-strength = <2>;
++					bias-pull-down;
++				};
++
++				tx-pins {
++					pins = "gpio12";
++					function = "gpio";
++					drive-strength = <2>;
++					bias-pull-up;
++				};
++
++				rx-pins {
++					pins = "gpio13";
++					function = "gpio";
++					drive-strength = <2>;
++					bias-pull-up;
++				};
++			};
++
+ 			rx_swr_active: rx-swr-active-state {
+ 				clk-pins {
+ 					pins = "gpio110";
+@@ -1964,7 +1994,8 @@ uart9: serial@4c90000 {
+ 				clock-names = "se";
+ 				interrupts = <GIC_SPI 312 IRQ_TYPE_LEVEL_HIGH>;
+ 				pinctrl-0 = <&qup_uart9_default>;
+-				pinctrl-names = "default";
++				pinctrl-1 = <&qup_uart9_sleep>;
++				pinctrl-names = "default", "sleep";
+ 				interconnects = <&clk_virt MASTER_QUP_CORE_1 RPM_ALWAYS_TAG
+ 						 &clk_virt SLAVE_QUP_CORE_1 RPM_ALWAYS_TAG>,
+ 						<&bimc MASTER_AMPSS_M0 RPM_ALWAYS_TAG
+-- 
+2.53.0
+

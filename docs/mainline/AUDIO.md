@@ -526,7 +526,7 @@ button switches both ways; no amplifier errors in the kernel log. Digital
 625 (-24 dB) was too soft; **769 (-6 dB, the kernel's limit) with analog
 1 is good and clear.** Raised in 6 dB steps during the call.
 
-**Built on this branch, not run on a phone** (HAL patch 0006, kernel
+**In image p1222b (and p1221z, p1222a), not run on a phone yet** (HAL patch 0006, kernel
 patches 0127 and 0128; 0006 compiled and tested against a mock mixer, the
 kernel patches compiled and checked with `dtc`). Everything below under
 "Default and volume keys" and "Optional amplifier" is that.
@@ -741,8 +741,9 @@ same on all of them as far as the stock DT shows (section 2).
   logs an error (state `wrongcard`) if `Motorola-doha` isn't card 0.
   Our card registers seconds after boot, after the ADSP, so a USB audio
   device present at boot would get card 0 first; the kernel command
-  line has `snd_usb_audio.index=-2,-2,-2,-2` (a slot mask without bit 0)
-  so the first four USB audio cards never take it. snd-usb-audio is a
+  line has `snd_usb_audio.index=-2` (a slot mask without bit 0)
+  so the first USB audio card never takes it (four entries until #302
+  needed the room on the full 512-byte command line). snd-usb-audio is a
   module that the product doesn't ship yet, so this is for later.
 - **`doha_audiotest`** (`audiotest/`, userdebug only): tone or recording
   through AAudio, i.e. through AudioFlinger and the HAL, from the shell

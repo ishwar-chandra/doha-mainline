@@ -1,0 +1,201 @@
+From 58b35731a1ac54ebefa5c8f3685602ef1cc10197 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 07:28:14 +0000
+Subject: [PATCH 199/199] arm64: dts: qcom: sm6125-motorola-doha: describe the
+ rear main camera
+
+The S5KGM1 on CCI bus 0 at 0x10 (0x20 in 8-bit form), MCLK0 at 24 MHz,
+reset on GPIO 48, with CSIPHY 0 (docs/clean-room/camera-raw-rear.md of
+doha_android, #347). Both it and its CAMSS endpoint are disabled:
+motorola-doha-camera.ko enables them when asked to.
+
+Lanes: the stock software sets the CSID's lane assignment to 0x4320 and
+the PHY's lane mask to 0x1f for this camera, exactly as for the front
+one: data on the PHY's lanes 0, 2, 3 and 4, the clock on lane 1. Mainline
+CAMSS numbers the data lanes without the clock lane, and its lane
+assignment for <0 1 2 3> is the same wiring; the front camera streams
+with it. So the endpoint is a copy of the front one's: data-lanes
+<0 1 2 3>, clock-lanes <7>.
+
+The vendor DT switches the front and the rear sensor's analogue and
+digital supplies with the same two GPIOs, 49 and 45, so the two fixed
+regulators lose the "front" in their names and serve both sensors; two
+regulators on one GPIO would conflict. The focus actuator (a DW9767 on
+the same bus) and its supply on GPIO 47 are left out until the actuator
+has a driver.
+
+Rotation 270: the stock mount angle is 90, Android's clockwise
+orientation, and libcamera's Android HAL reports 360 minus the rotation.
+Not yet checked on a picture.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 101 +++++++++++++++---
+ 1 file changed, 89 insertions(+), 12 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 74fb74ed7..afd1e5eac 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -140,24 +140,27 @@ vreg_codec_bob: regulator-codec-bob {
+ 	};
+ 
+ 	/*
+-	 * Supplies of the front camera, each a load switch or LDO that a GPIO
+-	 * turns on. Their voltages are not known.
++	 * Supplies of the front and the rear main camera, each a load switch
++	 * or LDO that a GPIO turns on: the vendor DT gives both sensors the
++	 * same two GPIOs. Their voltages are not known. The rear camera's
++	 * focus actuator has a third one, GPIO 47, not described while the
++	 * actuator has no driver.
+ 	 */
+-	vreg_cam_front_avdd: regulator-cam-front-avdd {
++	vreg_cam_avdd: regulator-cam-avdd {
+ 		compatible = "regulator-fixed";
+-		regulator-name = "cam_front_avdd";
++		regulator-name = "cam_avdd";
+ 		gpio = <&tlmm 49 GPIO_ACTIVE_HIGH>;
+ 		enable-active-high;
+-		pinctrl-0 = <&cam_front_avdd_en>;
++		pinctrl-0 = <&cam_avdd_en>;
+ 		pinctrl-names = "default";
+ 	};
+ 
+-	vreg_cam_front_dvdd: regulator-cam-front-dvdd {
++	vreg_cam_dvdd: regulator-cam-dvdd {
+ 		compatible = "regulator-fixed";
+-		regulator-name = "cam_front_dvdd";
++		regulator-name = "cam_dvdd";
+ 		gpio = <&tlmm 45 GPIO_ACTIVE_HIGH>;
+ 		enable-active-high;
+-		pinctrl-0 = <&cam_front_dvdd_en>;
++		pinctrl-0 = <&cam_dvdd_en>;
+ 		pinctrl-names = "default";
+ 	};
+ 
+@@ -350,6 +353,27 @@ &camss {
+ 	vdda-supply = <&vreg_l18a>;
+ 
+ 	ports {
++		/*
++		 * Disabled like the rear camera itself: CAMSS waits for the
++		 * sensors of all its enabled endpoints, so an enabled one that
++		 * doesn't probe would keep the front camera from working.
++		 * motorola-doha-camera.ko's "rear" parameter enables both.
++		 *
++		 * The stock software's lane assignment is 0x4320 for this PHY,
++		 * as for PHY 2: data on the PHY's lanes 0, 2, 3 and 4, the
++		 * clock on lane 1. Mainline counts the data lanes without the
++		 * clock lane, so they are 0 to 3 here.
++		 */
++		port@0 {
++			camss_csiphy0_in: endpoint {
++				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++				clock-lanes = <7>;
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&cam_rear_out>;
++				status = "disabled";
++			};
++		};
++
+ 		port@2 {
+ 			camss_csiphy2_in: endpoint {
+ 				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+@@ -361,6 +385,45 @@ camss_csiphy2_in: endpoint {
+ 	};
+ };
+ 
++&cci_i2c0 {
++	/* The rear main camera; its DW9767 focus actuator is on this bus too */
++	camera@10 {
++		compatible = "samsung,s5kgm1";
++		reg = <0x10>;
++
++		clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
++		assigned-clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
++		assigned-clock-rates = <24000000>;
++
++		reset-gpios = <&tlmm 48 GPIO_ACTIVE_LOW>;
++
++		vdda-supply = <&vreg_cam_avdd>;
++		vddd-supply = <&vreg_cam_dvdd>;
++		vddio-supply = <&vreg_l12a>;
++
++		pinctrl-0 = <&cam_mclk0_default>, <&cam_rear_reset>;
++		pinctrl-names = "default";
++
++		orientation = <1>; /* back */
++		/*
++		 * The stock camera config has mount angle 90, Android's clockwise
++		 * orientation; libcamera's Android HAL reports 360 - rotation.
++		 * Not checked on a picture yet.
++		 */
++		rotation = <270>;
++
++		status = "disabled";
++
++		port {
++			cam_rear_out: endpoint {
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <600000000>;
++				remote-endpoint = <&camss_csiphy0_in>;
++			};
++		};
++	};
++};
++
+ &cci_i2c1 {
+ 	camera@10 {
+ 		compatible = "samsung,s5k2x5";
+@@ -372,8 +435,8 @@ camera@10 {
+ 
+ 		reset-gpios = <&tlmm 42 GPIO_ACTIVE_LOW>;
+ 
+-		vdda-supply = <&vreg_cam_front_avdd>;
+-		vddd-supply = <&vreg_cam_front_dvdd>;
++		vdda-supply = <&vreg_cam_avdd>;
++		vddd-supply = <&vreg_cam_dvdd>;
+ 		vddio-supply = <&vreg_l12a>;
+ 
+ 		pinctrl-0 = <&cam_mclk1_default>, <&cam_front_reset>,
+@@ -1093,6 +1156,13 @@ cam_mipi_sel_front: cam-mipi-sel-front-state {
+ 		output-low;
+ 	};
+ 
++	cam_mclk0_default: cam-mclk0-default-state {
++		pins = "gpio34";
++		function = "cam_mclk";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	cam_mclk1_default: cam-mclk1-default-state {
+ 		pins = "gpio35";
+ 		function = "cam_mclk";
+@@ -1107,14 +1177,21 @@ cam_front_reset: cam-front-reset-state {
+ 		bias-disable;
+ 	};
+ 
+-	cam_front_dvdd_en: cam-front-dvdd-en-state {
++	cam_dvdd_en: cam-dvdd-en-state {
+ 		pins = "gpio45";
+ 		function = "gpio";
+ 		drive-strength = <2>;
+ 		bias-disable;
+ 	};
+ 
+-	cam_front_avdd_en: cam-front-avdd-en-state {
++	cam_rear_reset: cam-rear-reset-state {
++		pins = "gpio48";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_avdd_en: cam-avdd-en-state {
+ 		pins = "gpio49";
+ 		function = "gpio";
+ 		drive-strength = <2>;
+-- 
+2.53.0
+

@@ -5,13 +5,14 @@
 #
 # Usage: camera-host.sh push
 #        camera-host.sh load|cci|camss|setup|capture [N]|tpg CSID [VFE]|state|ctrl [C=V]
-#        camera-host.sh pull OUTDIR     frames.raw plus histogram and PNGs
+#        camera-host.sh pull OUTDIR [raw10.py options]   frames.raw plus histogram and PNGs
 #
 # The modules must come from the same kernel build as the image: KOUT is
 # that build's output folder. SERIAL picks the phone (default: the only
 # one attached). TOOLS has the static arm64 media-ctl and v4l2-ctl.
 # push refuses modules for another kernel than the running one; FORCE=1
-# pushes them anyway.
+# pushes them anyway. CAM=rear runs the steps for the rear main camera
+# (#347); pull then needs raw10.py's --width/--height/--stride options.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -43,10 +44,11 @@ pull)
 	out=${2:?usage: $0 pull OUTDIR}
 	mkdir -p "$out"
 	"${ADB[@]}" pull "$DIR/frames.raw" "$out/frames.raw"
-	python3 "$HERE/raw10.py" "$out/frames.raw" "$out/frame"
+	shift 2
+	python3 "$HERE/raw10.py" "$out/frames.raw" "$out/frame" "$@"
 	;;
 load|cci|camss|setup|capture|tpg|state|ctrl)
-	"${ADB[@]}" shell "$DIR/camera-phone.sh" "$@" ;;
+	"${ADB[@]}" shell "CAM=${CAM:-front} $DIR/camera-phone.sh" "$@" ;;
 *)
-	sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 2 ;;
+	sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

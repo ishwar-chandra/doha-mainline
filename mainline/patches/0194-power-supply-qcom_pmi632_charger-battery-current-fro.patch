@@ -1,0 +1,425 @@
+From 103bd486706eb74fe6779bc2637284a5938af22a Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 20 Dec 2026 20:49:02 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: battery current from the
+ QG ADC
+
+The battery supply had no current_now or charge_counter, and its level
+comes from the loaded voltage alone (9-13 % at 3.70 V under load where
+LineageOS said ~39 %, #302). The PMI632's QGauge ADC at 0x4800 already
+samples VBAT and IBAT; reading its results is the first step towards a
+level from OCV plus charge counting, and the current tells whether the
+battery supplies the load with the cable in.
+
+Read QG only: check TYPE/SUBTYPE and QG_OK at probe, log the sampling
+setup and the raw values once (the scale is taken from downstream
+and still needs a known load), and add current_now (LAST_ADC_I),
+current_avg (S2 average I), voltage_ocv (S7 power-on OCV) and
+charge_counter (level x design capacity, as downstream; QG has no
+coulomb counter) to pmi632-battery. The QG ADC's raw current is positive
+while discharging (measured on doha 2026-12-20: +530..580 mA while VBAT fell
+under load with "Not charging"), but the power supply ABI wants negative
+for discharge, so current_now and current_avg negate it. charge_counter is
+not integrated from the current.
+
+Without a sampling QG the battery
+supply keeps its old property list; if the samples freeze later, the QG
+properties read -ENODATA. No QG, hold, IRQ or SDAM register is written,
+so LineageOS finds QG as it left it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 320 ++++++++++++++++++++-
+ 1 file changed, 315 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index b5d17624d..e0a31170c 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -27,6 +27,9 @@
+  *    battery temperature, a missing battery, a battery voltage above the
+  *    float voltage, or limits found changed behind our back switch
+  *    charging off and latch it off until user space asks again.
++ *
++ * The battery supply also reports the battery current and the power-on
++ * OCV from the PMIC's QGauge (QG) ADC, read only (see QG_BASE).
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -107,6 +110,55 @@
+ #define  USBIN_MODE_CHG			BIT(0)
+ #define USBIN_CURRENT_LIMIT_CFG		0x370
+ 
++/*
++ * QGauge (QG) peripheral of the PMI632, same SPMI slave and regmap, at
++ * 0x4800 (no DT node: the TYPE register is checked instead). Offsets and
++ * scaling from downstream qg-reg.h, qg-defs.h and qg-util.c. QG is an ADC
++ * block that samples VBAT and IBAT and averages them over a FIFO period;
++ * it has no hardware coulomb counter (downstream computes the state of
++ * charge in user space). This driver only reads it: no hold bits (0x41,
++ * 0x42), no trigger, config, IRQ or SDAM register is ever written, so the
++ * values read are those of the sampling setup the bootloader or LineageOS
++ * left. Registers read without hold here are read without hold downstream
++ * too (LAST_ADC_V, S2_NORMAL_AVG_V/I).
++ */
++#define QG_BASE			0x4800
++#define QG_PERPH_TYPE		0x04
++#define  QG_TYPE		0x0d
++#define QG_PERPH_SUBTYPE	0x05
++#define  QG_SUBTYPE_IBAT_5A	0x3
++#define  QG_SUBTYPE_IBAT_10A	0x4
++#define QG_STATUS1		0x08
++#define  QG_OK_BIT		BIT(7)
++#define QG_STATUS2		0x09
++#define QG_STATUS3		0x0a
++#define  QG_COUNT_FIFO_RT_MASK	GENMASK(3, 0)
++#define QG_S2_NORMAL_MEAS_CTL2	0x51
++#define  QG_FIFO_LENGTH_MASK	GENMASK(5, 3)
++#define  QG_NUM_OF_ACCUM_MASK	GENMASK(2, 0)
++#define QG_S2_NORMAL_MEAS_CTL3	0x52	/* sample interval, 10 ms units */
++#define QG_S7_PON_OCV_V		0x70	/* u16 LE, taken at power-on */
++#define QG_S7_PON_OCV_I		0x72	/* s16 LE */
++#define QG_S3_GOOD_OCV_V	0x74
++#define QG_S3_GOOD_OCV_I	0x76
++#define QG_S2_NORMAL_AVG_V	0x80	/* average of the last FIFO period */
++#define QG_S2_NORMAL_AVG_I	0x82
++#define QG_LAST_ADC_V		0xc0	/* last single sample */
++#define QG_LAST_ADC_I		0xc2
++/*
++ * Scaling (downstream V_RAW_TO_UV, qg_iraw_to_ua): 194.637 uV per LSB;
++ * 152.588 uA per LSB on the 5 A subtype, 305.176 on the 10 A one. Not yet
++ * checked against a meter or ADC5 on doha. The current's raw sign is
++ * positive while discharging (measured on doha 2026-12-20, VBAT falling
++ * under load with "Not charging"), the opposite of the power supply ABI,
++ * so CURRENT_NOW and CURRENT_AVG negate it.
++ */
++#define QG_V_NV_PER_LSB		194637LL
++#define QG_I_5A_NA_PER_LSB	152588LL
++#define QG_I_10A_NA_PER_LSB	305176LL
++/* LAST_ADC V and I raw unchanged for this many notify periods: not sampling */
++#define QG_STALE_PERIODS	3
++
+ /* CHGR_STATUS_1 charger states */
+ enum {
+ 	CHG_INHIBIT = 0,
+@@ -262,6 +314,12 @@ struct pmi632_chg {
+ 	struct delayed_work notify;	/* uevents when the level or status moved */
+ 	int last_cap, last_status, last_online;
+ 
++	/* QG, read only; qg_na_per_lsb = 0: not used */
++	long long qg_na_per_lsb;
++	unsigned int qg_last_v, qg_last_i;	/* raw, for the stale check */
++	int qg_same;			/* notify periods without a change */
++	bool qg_stale;
++
+ 	struct mutex lock;	/* control state, register writes, capacity */
+ 	enum pmi632_control control;
+ 	bool paused;		/* CTRL_ON, but charging off for a zone */
+@@ -965,6 +1023,143 @@ static const enum power_supply_property pmi632_bat_props[] = {
+ 	POWER_SUPPLY_PROP_TEMP,
+ };
+ 
++/* The same plus what needs QG, used when QG was found sampling at probe */
++static const enum power_supply_property pmi632_bat_qg_props[] = {
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CURRENT_AVG,
++	POWER_SUPPLY_PROP_CHARGE_COUNTER,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_TEMP,
++};
++
++#define BAT_DESIGN_UAH		4000000
++
++static int pmi632_qg_raw(struct pmi632_chg *chg, u16 off, unsigned int *raw)
++{
++	__le16 b;
++	int ret;
++
++	ret = regmap_bulk_read(chg->regmap, QG_BASE + off, &b, sizeof(b));
++	if (!ret)
++		*raw = le16_to_cpu(b);
++	return ret;
++}
++
++/*
++ * A 16-bit value is two byte reads in one SPMI transfer, without the hold
++ * bits (writes) it could tear between two samples. Read twice and accept
++ * two reads within 2 LSB, else take a third (whether this is ever needed
++ * is unknown).
++ */
++static int pmi632_qg_read16(struct pmi632_chg *chg, u16 off, bool sign,
++			    int *val)
++{
++	unsigned int a, b;
++	int x, y, ret;
++
++	ret = pmi632_qg_raw(chg, off, &a);
++	if (!ret)
++		ret = pmi632_qg_raw(chg, off, &b);
++	if (ret)
++		return ret;
++	x = sign ? sign_extend32(a, 15) : a;
++	y = sign ? sign_extend32(b, 15) : b;
++	if (abs(x - y) > 2) {
++		ret = pmi632_qg_raw(chg, off, &b);
++		if (ret)
++			return ret;
++		y = sign ? sign_extend32(b, 15) : b;
++	}
++	*val = y;
++	return 0;
++}
++
++static int pmi632_qg_uv(int raw)
++{
++	return div_s64(QG_V_NV_PER_LSB * raw, 1000);
++}
++
++static int pmi632_qg_ua(struct pmi632_chg *chg, int raw)
++{
++	return div_s64(chg->qg_na_per_lsb * raw, 1000);
++}
++
++/* -ENODATA once QG stops sampling (QG_OK clear or frozen samples) */
++static int pmi632_qg_get(struct pmi632_chg *chg, enum power_supply_property psp,
++			 int *val)
++{
++	unsigned int st1;
++	int raw, ret;
++
++	if (READ_ONCE(chg->qg_stale))
++		return -ENODATA;
++	ret = regmap_read(chg->regmap, QG_BASE + QG_STATUS1, &st1);
++	if (ret)
++		return ret;
++	if (!(st1 & QG_OK_BIT))
++		return -ENODATA;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		ret = pmi632_qg_read16(chg, QG_LAST_ADC_I, true, &raw);
++		if (!ret)
++			*val = -pmi632_qg_ua(chg, raw);
++		return ret;
++	case POWER_SUPPLY_PROP_CURRENT_AVG:
++		ret = pmi632_qg_read16(chg, QG_S2_NORMAL_AVG_I, true, &raw);
++		if (!ret)
++			*val = -pmi632_qg_ua(chg, raw);
++		return ret;
++	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
++		/* Taken at the last cold power-on, so it is static per boot */
++		ret = pmi632_qg_read16(chg, QG_S7_PON_OCV_V, false, &raw);
++		if (!ret && !raw)
++			return -ENODATA;
++		if (!ret)
++			*val = pmi632_qg_uv(raw);
++		return ret;
++	default:
++		return -EINVAL;
++	}
++}
++
++/*
++ * Called from the notify work: if the last single V and I samples haven't
++ * changed for QG_STALE_PERIODS periods, QG isn't sampling (e.g. a set-up
++ * step downstream does was never done, unverified) and the QG properties
++ * read -ENODATA from then on, until the samples move again.
++ */
++static void pmi632_qg_check(struct pmi632_chg *chg)
++{
++	unsigned int v, i;
++
++	if (!chg->qg_na_per_lsb)
++		return;
++	if (pmi632_qg_raw(chg, QG_LAST_ADC_V, &v) ||
++	    pmi632_qg_raw(chg, QG_LAST_ADC_I, &i))
++		return;
++	if (v != chg->qg_last_v || i != chg->qg_last_i) {
++		chg->qg_last_v = v;
++		chg->qg_last_i = i;
++		chg->qg_same = 0;
++		if (READ_ONCE(chg->qg_stale))
++			dev_info(chg->dev, "QG samples moving again\n");
++		WRITE_ONCE(chg->qg_stale, false);
++	} else if (++chg->qg_same == QG_STALE_PERIODS && !READ_ONCE(chg->qg_stale)) {
++		dev_warn(chg->dev, "QG samples frozen (V %#x I %#x): no current readings\n",
++			 v, i);
++		WRITE_ONCE(chg->qg_stale, true);
++	}
++}
++
+ /* Rough, from the loaded voltage: wrong while charging or under load */
+ static int pmi632_capacity(int uv)
+ {
+@@ -1070,13 +1265,25 @@ static int pmi632_bat_get(struct power_supply *psy,
+ 		val->intval = 4400000;
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+-		val->intval = 4000000;
++		val->intval = BAT_DESIGN_UAH;
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 		val->intval = pmi632_bat_capacity(chg);
+ 		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
++		/*
++		 * Not a measured count (QG has no coulomb counter): the
++		 * level times the design capacity, as downstream reports it
++		 * (full_soc x charge_full).
++		 */
++		val->intval = pmi632_bat_capacity(chg) * (BAT_DESIGN_UAH / 100);
++		return 0;
+ 	case POWER_SUPPLY_PROP_TEMP:
+ 		return pmi632_bat_temp(chg, &val->intval);
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++	case POWER_SUPPLY_PROP_CURRENT_AVG:
++	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
++		return pmi632_qg_get(chg, psp, &val->intval);
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -1090,6 +1297,103 @@ static const struct power_supply_desc pmi632_bat_desc = {
+ 	.get_property = pmi632_bat_get,
+ };
+ 
++static const struct power_supply_desc pmi632_bat_qg_desc = {
++	.name = "pmi632-battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = pmi632_bat_qg_props,
++	.num_properties = ARRAY_SIZE(pmi632_bat_qg_props),
++	.get_property = pmi632_bat_get,
++};
++
++/*
++ * Read only. Logs QG's identity, status, sampling setup and the raw values
++ * once (for the hardware check of scale and sign) and sets qg_na_per_lsb
++ * if QG is there and sampling. Any doubt: QG stays unused and the battery
++ * supply has no current, as before.
++ */
++static void pmi632_qg_probe(struct pmi632_chg *chg)
++{
++	unsigned int type, subtype, st1, st2, st3, ctl2, ctl3;
++	int lv, li, av, ai, pv, pi, sv, si, ret;
++	long long na;
++
++	ret = regmap_read(chg->regmap, QG_BASE + QG_PERPH_TYPE, &type);
++	if (!ret)
++		ret = regmap_read(chg->regmap, QG_BASE + QG_PERPH_SUBTYPE, &subtype);
++	if (ret) {
++		dev_info(chg->dev, "QG unreadable (%d): no battery current\n", ret);
++		return;
++	}
++	if (type != QG_TYPE) {
++		dev_info(chg->dev, "no QG at %#x (type %#x): no battery current\n",
++			 QG_BASE, type);
++		return;
++	}
++	if (subtype == QG_SUBTYPE_IBAT_5A)
++		na = QG_I_5A_NA_PER_LSB;
++	else if (subtype == QG_SUBTYPE_IBAT_10A)
++		na = QG_I_10A_NA_PER_LSB;
++	else {
++		dev_info(chg->dev, "QG subtype %#x unknown: no battery current\n",
++			 subtype);
++		return;
++	}
++
++	ret = regmap_read(chg->regmap, QG_BASE + QG_STATUS1, &st1);
++	if (!ret)
++		ret = regmap_read(chg->regmap, QG_BASE + QG_STATUS2, &st2);
++	if (!ret)
++		ret = regmap_read(chg->regmap, QG_BASE + QG_STATUS3, &st3);
++	if (!ret)
++		ret = regmap_read(chg->regmap, QG_BASE + QG_S2_NORMAL_MEAS_CTL2, &ctl2);
++	if (!ret)
++		ret = regmap_read(chg->regmap, QG_BASE + QG_S2_NORMAL_MEAS_CTL3, &ctl3);
++	if (!ret)
++		ret = pmi632_qg_read16(chg, QG_LAST_ADC_V, false, &lv);
++	if (!ret)
++		ret = pmi632_qg_read16(chg, QG_LAST_ADC_I, true, &li);
++	if (!ret)
++		ret = pmi632_qg_read16(chg, QG_S2_NORMAL_AVG_V, false, &av);
++	if (!ret)
++		ret = pmi632_qg_read16(chg, QG_S2_NORMAL_AVG_I, true, &ai);
++	if (!ret)
++		ret = pmi632_qg_read16(chg, QG_S7_PON_OCV_V, false, &pv);
++	if (!ret)
++		ret = pmi632_qg_read16(chg, QG_S7_PON_OCV_I, true, &pi);
++	if (!ret)
++		ret = pmi632_qg_read16(chg, QG_S3_GOOD_OCV_V, false, &sv);
++	if (!ret)
++		ret = pmi632_qg_read16(chg, QG_S3_GOOD_OCV_I, true, &si);
++	if (ret) {
++		dev_info(chg->dev, "QG registers unreadable (%d): no battery current\n", ret);
++		return;
++	}
++
++	/* Scale unverified; the sign below is the raw one (positive = discharge) */
++	dev_info(chg->dev, "QG %#x/%#x status %#x/%#x/%#x (fifo now %lu), S2 fifo length %lu, accum %u, interval %u ms\n",
++		 type, subtype, st1, st2, st3, FIELD_GET(QG_COUNT_FIFO_RT_MASK, st3),
++		 FIELD_GET(QG_FIFO_LENGTH_MASK, ctl2) + 1,
++		 1U << (FIELD_GET(QG_NUM_OF_ACCUM_MASK, ctl2) + 1), ctl3 * 10);
++	dev_info(chg->dev, "QG raw: last V %#x I %#x, avg V %#x I %#x, S7 PON V %#x I %#x, S3 V %#x I %#x\n",
++		 lv, li & 0xffff, av, ai & 0xffff, pv, pi & 0xffff, sv, si & 0xffff);
++	dev_info(chg->dev, "QG (unverified scale): last %d uV %lld uA, avg %d uV %lld uA, PON OCV %d uV %lld uA\n",
++		 pmi632_qg_uv(lv), div_s64(na * li, 1000), pmi632_qg_uv(av),
++		 div_s64(na * ai, 1000), pmi632_qg_uv(pv), div_s64(na * pi, 1000));
++
++	if (!(st1 & QG_OK_BIT)) {
++		dev_info(chg->dev, "QG not sampling (QG_OK clear): no battery current\n");
++		return;
++	}
++	if (pmi632_qg_uv(lv) < VBAT_PLAUSIBLE_MIN_UV ||
++	    pmi632_qg_uv(lv) > VBAT_PLAUSIBLE_MAX_UV) {
++		dev_info(chg->dev, "QG battery voltage implausible: no battery current\n");
++		return;
++	}
++	chg->qg_last_v = lv;
++	chg->qg_last_i = li & 0xffff;
++	chg->qg_na_per_lsb = na;
++}
++
+ static int pmi632_get_iio(struct pmi632_chg *chg, const char *name,
+ 			  struct iio_channel **ch)
+ {
+@@ -1118,9 +1422,12 @@ static void pmi632_notify(struct work_struct *work)
+ {
+ 	struct pmi632_chg *chg = container_of(work, struct pmi632_chg,
+ 					      notify.work);
+-	int cap = pmi632_bat_capacity(chg);
+-	int status = pmi632_status(chg);
+-	int online = pmi632_usb_online(chg);
++	int cap, status, online;
++
++	pmi632_qg_check(chg);
++	cap = pmi632_bat_capacity(chg);
++	status = pmi632_status(chg);
++	online = pmi632_usb_online(chg);
+ 
+ 	if (cap != chg->last_cap || status != chg->last_status) {
+ 		chg->last_cap = cap;
+@@ -1218,9 +1525,12 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, PTR_ERR(chg->chg_psy),
+ 				     "failed to register the charger\n");
+ 
++	pmi632_qg_probe(chg);
+ 	cfg.attr_grp = NULL;
+ 	cfg.fwnode = NULL;
+-	chg->bat_psy = devm_power_supply_register(dev, &pmi632_bat_desc, &cfg);
++	chg->bat_psy = devm_power_supply_register(dev, chg->qg_na_per_lsb ?
++						  &pmi632_bat_qg_desc : &pmi632_bat_desc,
++						  &cfg);
+ 	if (IS_ERR(chg->bat_psy))
+ 		return dev_err_probe(dev, PTR_ERR(chg->bat_psy),
+ 				     "failed to register the battery\n");
+-- 
+2.53.0
+

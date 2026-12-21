@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 20 Dec 2026 20:43:35 +0000
+Subject: [PATCH 37/37] android: torch of the rear camera on the Moto G8 Plus
+
+Android setTorchMode needs FLASH_INFO_AVAILABLE and a HAL set_torch_mode,
+which must report AVAILABLE_ON/OFF through torch_mode_status_change
+(camera_common.h): the camera service and SystemUI learn the torch state
+only from that callback.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/android/camera3_hal.cpp         | 38 +++++++++++++++++++++++++---
+ src/android/camera_capabilities.cpp |  7 +++++-
+ src/android/doha_torch.h            | 39 +++++++++++++++++++++++++++++
+ 3 files changed, 80 insertions(+), 4 deletions(-)
+ create mode 100644 src/android/doha_torch.h
+
+diff --git a/src/android/camera3_hal.cpp b/src/android/camera3_hal.cpp
+index 4fe4cec..e5178fe 100644
+--- a/src/android/camera3_hal.cpp
++++ b/src/android/camera3_hal.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "camera_device.h"
+ #include "camera_hal_manager.h"
++#include "doha_torch.h"
+ 
+ using namespace libcamera;
+ 
+@@ -30,9 +31,13 @@ static int hal_get_camera_info(int id, struct camera_info *info)
+ 	return CameraHalManager::instance()->getCameraInfo(id, info);
+ }
+ 
++/* The provider's callbacks, for the torch status (hal_set_torch_mode). */
++static const camera_module_callbacks_t *torchCallbacks;
++
+ static int hal_set_callbacks(const camera_module_callbacks_t *callbacks)
+ {
+ 	CameraHalManager::instance()->setCallbacks(callbacks);
++	torchCallbacks = callbacks;
+ 
+ 	return 0;
+ }
+@@ -45,10 +50,33 @@ static int hal_open_legacy([[maybe_unused]] const struct hw_module_t *module,
+ 	return -ENOSYS;
+ }
+ 
+-static int hal_set_torch_mode([[maybe_unused]] const char *camera_id,
+-			      [[maybe_unused]] bool enabled)
++static int hal_set_torch_mode(const char *camera_id, bool enabled)
+ {
+-	return -ENOSYS;
++	struct camera_info info;
++
++	/* Only the rear camera has the LED, and only if the kernel has it. */
++	if (!camera_id || CameraHalManager::instance()->getCameraInfo(atoi(camera_id), &info) ||
++	    info.facing != CAMERA_FACING_BACK)
++		return -ENOSYS;
++	if (!doha_torch::present())
++		return -ENOSYS;
++
++	if (doha_torch::write(enabled))
++		return -EIO;
++
++	/*
++	 * camera_common.h: a successful set_torch_mode() must trigger an
++	 * AVAILABLE_ON or AVAILABLE_OFF callback. The camera service keeps the
++	 * torch status only from this callback; without it, it never tells
++	 * SystemUI that the torch is on, and the tile asks for "on" again on
++	 * every tap.
++	 */
++	if (torchCallbacks && torchCallbacks->torch_mode_status_change)
++		torchCallbacks->torch_mode_status_change(torchCallbacks, camera_id,
++							 enabled ? TORCH_MODE_STATUS_AVAILABLE_ON
++								 : TORCH_MODE_STATUS_AVAILABLE_OFF);
++
++	return 0;
+ }
+ 
+ /*
+@@ -62,6 +90,10 @@ static int hal_init()
+ 
+ 	CameraHalManager::instance()->init();
+ 
++	/* A provider that died with the torch on must not leave it on. */
++	if (doha_torch::present())
++		doha_torch::write(false);
++
+ 	return 0;
+ }
+ 
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index a0e2541..f3cd74a 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "camera_capabilities.h"
+ 
++#include "doha_torch.h"
++
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+@@ -1288,7 +1290,10 @@ int CameraCapabilities::initializeStaticMetadata()
+ 		    ANDROID_SYNC_MAX_LATENCY_UNKNOWN);
+ 
+ 	/* Flash static metadata. */
+-	char flashAvailable = ANDROID_FLASH_INFO_AVAILABLE_FALSE;
++	/* Only the rear camera has the LED; it is the torch's (doha_torch.h). */
++	char flashAvailable = (facing_ == CAMERA_FACING_BACK && doha_torch::present())
++				      ? ANDROID_FLASH_INFO_AVAILABLE_TRUE
++				      : ANDROID_FLASH_INFO_AVAILABLE_FALSE;
+ 	staticMetadata_->addEntry(ANDROID_FLASH_INFO_AVAILABLE,
+ 				  flashAvailable);
+ 
+diff --git a/src/android/doha_torch.h b/src/android/doha_torch.h
+new file mode 100644
+index 0000000..fdfe5ba
+--- /dev/null
++++ b/src/android/doha_torch.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Moto G8 Plus: the torch of the rear camera
++ *
++ * The rear LED is the PMI632's flash module (kernel leds-qcom-flash), which
++ * shows as /sys/class/leds/white:flash. Writing brightness lights it in torch
++ * mode. Never strobe or flash mode: untested on the hardware.
++ */
++
++#pragma once
++
++#include <fcntl.h>
++#include <string.h>
++#include <unistd.h>
++
++namespace doha_torch {
++
++/* 26 of 255 (~10 % of 500 mA): seen lit on the phone, cool to the touch. The
++ * kernel's brightness limit for torch is 255; never go above 64. */
++static constexpr const char *kNode = "/sys/class/leds/white:flash/brightness";
++static constexpr const char *kLevelOn = "26";
++
++inline bool present()
++{
++	return access(kNode, W_OK) == 0;
++}
++
++inline int write(bool on)
++{
++	int fd = open(kNode, O_WRONLY | O_CLOEXEC);
++	if (fd < 0)
++		return -1;
++	const char *s = on ? kLevelOn : "0";
++	ssize_t n = ::write(fd, s, strlen(s));
++	close(fd);
++	return n < 0 ? -1 : 0;
++}
++
++} /* namespace doha_torch */
+-- 
+2.53.0
+

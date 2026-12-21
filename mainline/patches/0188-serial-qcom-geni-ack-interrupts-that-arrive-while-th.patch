@@ -1,0 +1,124 @@
+From 95aaaf216028e7c3a08df2f81290b81b99851316 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 20 Dec 2026 00:55:17 +0000
+Subject: [PATCH] serial: qcom-geni: ack interrupts that arrive while the port
+ suspends
+
+uart_suspend_port() sets uport->suspended before it calls stop_rx() and
+shutdown(), and the SE interrupt stays enabled until shutdown() calls
+disable_irq(). qcom_geni_serial_isr() returns IRQ_NONE for a suspended
+port without reading or clearing any status. If a status becomes pending
+in that window (RX data from the peer, or the cancel/abort that
+stop_rx_dma() raises and does not clear itself), the level-triggered SE
+interrupt stays asserted and fires back to back until the spurious IRQ
+detector gives up:
+
+  irq 171: nobody cared (try booting with the "irqpoll" option)
+  ...
+  _raw_spin_unlock_irq+0x10/0x44 (P)
+  qcom_geni_serial_suspend+0x58/0xa4
+  handlers: qcom_geni_serial_isr
+  Disabling IRQ #171
+
+The line stays disabled after resume (startup()'s enable_irq() only
+balances shutdown()'s disable_irq()), so the port never receives again.
+On doha's Bluetooth UART (WCN3950, hci_qca with IBS) the chip's
+WAKE_ACKs are never seen: "wake retransmit timeout" every 100 ms and
+every HCI command times out. This hit on the 8th forced s2idle with the
+BT pin/wake-IRQ patches and on the 1st without them.
+
+For a DMA-mode port, ack M, S, DMA TX and DMA RX status and return
+IRQ_HANDLED instead. Why this is safe:
+
+- This path is only reached after uart_suspend_port() set ->suspended.
+  stop_rx() runs under the port lock, and the ISR takes the same lock
+  before it touches the status, so the clear can't land inside
+  stop_rx_dma()'s polls for RX_EOT or RX_RESET_DONE. Either it runs
+  before stop_rx() (nothing of the cancel is pending yet) or after it
+  (it clears what stop_rx() left, e.g. S_CMD_CANCEL).
+- In DMA mode these status bits are latched events, not levels, so a
+  clear stays cleared. The port is being shut down, so any RX data is
+  dropped anyway.
+- The registers are only touched if pm_runtime_get_if_active() succeeds:
+  the SE is RPM_ACTIVE and can't start a runtime suspend while the ISR
+  holds the reference. pm_runtime_status_suspended() was not enough, as
+  during RPM_SUSPENDING the runtime_suspend callback may already have
+  gated the SE clocks. The reference is dropped with
+  pm_runtime_put_noidle(): the port's own references (startup(), the
+  open port's PM state) are only put after shutdown()'s disable_irq(),
+  which waits for this handler, so the count never reaches zero here.
+
+FIFO-mode ports (the console) keep the old IRQ_NONE, decided by
+SE_GENI_DMA_MODE_EN: their RX watermark is a level that would re-assert
+after a clear unless the FIFO is drained, and stop_rx_fifo() masks the
+RX interrupts and clears its own status under the port lock. A console
+with no_console_suspend never sets ->suspended.
+
+The downstream msm_geni_serial driver always clears the status in its
+ISR for non-console ports.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/tty/serial/qcom_geni_serial.c | 46 +++++++++++++++++++++++++--
+ 1 file changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/tty/serial/qcom_geni_serial.c b/drivers/tty/serial/qcom_geni_serial.c
+index 86ad78fae..5655c78bd 100644
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -1211,8 +1211,50 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
+ 	struct tty_port *tport = &uport->state->port;
+ 	struct qcom_geni_serial_port *port = to_dev_port(uport);
+ 
+-	if (uport->suspended)
+-		return IRQ_NONE;
++	if (uport->suspended) {
++		/*
++		 * uart_suspend_port() sets ->suspended before stop_rx() and
++		 * shutdown() have quiesced the engine, and the interrupt stays
++		 * enabled until shutdown() disables it. In DMA mode, stop_rx()
++		 * leaves the S_CMD_CANCEL/ABORT status of its cancel pending,
++		 * and a pending status keeps the level-triggered SE interrupt
++		 * asserted. Returning IRQ_NONE without clearing it storms
++		 * until the spurious IRQ detector disables the line for good
++		 * ("nobody cared"), and the port never receives again after
++		 * resume. For a DMA-mode port, ack it instead: those status
++		 * bits are latched events, the port is being shut down and
++		 * any RX data is dropped anyway. The port lock serialises
++		 * this with stop_rx()'s polls for the cancel/abort/reset.
++		 *
++		 * FIFO-mode ports (the console) keep the old behaviour: their
++		 * RX watermark is level and would re-assert after a clear
++		 * unless the FIFO is drained, and stop_rx_fifo() masks and
++		 * clears its own status.
++		 *
++		 * Only touch the registers if the SE is runtime active: once
++		 * a runtime suspend has started, its clocks may be off.
++		 */
++		irqreturn_t ret = IRQ_NONE;
++
++		if (pm_runtime_get_if_active(uport->dev) <= 0)
++			return IRQ_NONE;
++
++		uart_port_lock(uport);
++		if (readl(uport->membase + SE_GENI_DMA_MODE_EN)) {
++			writel(readl(uport->membase + SE_GENI_M_IRQ_STATUS),
++			       uport->membase + SE_GENI_M_IRQ_CLEAR);
++			writel(readl(uport->membase + SE_GENI_S_IRQ_STATUS),
++			       uport->membase + SE_GENI_S_IRQ_CLEAR);
++			writel(readl(uport->membase + SE_DMA_TX_IRQ_STAT),
++			       uport->membase + SE_DMA_TX_IRQ_CLR);
++			writel(readl(uport->membase + SE_DMA_RX_IRQ_STAT),
++			       uport->membase + SE_DMA_RX_IRQ_CLR);
++			ret = IRQ_HANDLED;
++		}
++		uart_port_unlock(uport);
++		pm_runtime_put_noidle(uport->dev);
++		return ret;
++	}
+ 
+ 	uart_port_lock(uport);
+ 
+-- 
+2.53.0
+

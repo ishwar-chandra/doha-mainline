@@ -1,0 +1,78 @@
+From 8ef9d2d6713d82145246c63c8e4c19c594933a58 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 19 Dec 2026 15:06:50 +0000
+Subject: [PATCH 176/177] wifi: ath10k: wmi-tlv: tell WCN3990 firmware a WoW is
+ a system suspend
+
+On the Moto G8 Plus (SM6125, WCN3990) the WLAN
+firmware asserted in WoW on a home network, 8 s into a system
+suspend: "Asserted in wlan_powersave_sta.c:
+wlan_ps_sta_health_monitor_timeout:2746" (doha_android #256, image
+p1222a). The STA power-save health monitor gave up on a state machine
+that ath10k drives differently from the vendor driver.
+
+The vendor driver (qcacld-3.0 in the 4.14 msm kernel) sets
+WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW (0x20) in WMI_WOW_ENABLE_CMDID for every
+system suspend and leaves it clear only for runtime PM
+(components/pmo/core/src/wlan_pmo_suspend_resume.c:816-821; the flag is
+in fw-api fw/wmi_unified.h:18626). The flags field already exists in
+struct wmi_tlv_wow_enable_cmd; ath10k sent 0. ath10k enters WoW only
+from mac80211's suspend op, i.e. always for a system suspend, so set
+the flag there.
+
+Only for WCN3990: that is the firmware the flag was checked against,
+and the one qcacld always runs with it. Other TLV firmware (QCA6174,
+QCA9377) keeps sending flags 0.
+
+The optional MOD_DTIM_ON_SYS_SUSPEND (0x40) that qcacld adds when its
+ini asks for it is left out.
+
+Untested on hardware yet: hypothesis H1 of #256.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/wmi-tlv.c | 10 +++++++++-
+ drivers/net/wireless/ath/ath10k/wmi-tlv.h |  6 ++++++
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/wmi-tlv.c b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+index 53267d3c6..1a2957903 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi-tlv.c
++++ b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+@@ -3724,7 +3724,15 @@ ath10k_wmi_tlv_op_gen_wow_enable(struct ath10k *ar)
+ 	if (!ar->bus_param.link_can_suspend)
+ 		cmd->pause_iface_config = __cpu_to_le32(WOW_IFACE_PAUSE_DISABLED);
+ 
+-	ath10k_dbg(ar, ATH10K_DBG_WMI, "wmi tlv wow enable\n");
++	/* ath10k only enters WoW from mac80211's suspend op, i.e. for a
++	 * system suspend. The WCN3990 firmware is only ever run with this
++	 * flag set by the vendor driver; tell it, so it takes the same path.
++	 */
++	if (ar->hw_rev == ATH10K_HW_WCN3990)
++		cmd->flags = __cpu_to_le32(WMI_TLV_WOW_FLAG_SYSTEM_SUSPEND_WOW);
++
++	ath10k_dbg(ar, ATH10K_DBG_WMI, "wmi tlv wow enable flags 0x%x\n",
++		   __le32_to_cpu(cmd->flags));
+ 	return skb;
+ }
+ 
+diff --git a/drivers/net/wireless/ath/ath10k/wmi-tlv.h b/drivers/net/wireless/ath/ath10k/wmi-tlv.h
+index 582b3112a..eccee2d7e 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi-tlv.h
++++ b/drivers/net/wireless/ath/ath10k/wmi-tlv.h
+@@ -2244,6 +2244,12 @@ struct wmi_tlv_wow_enable_cmd {
+ 	__le32 flags;
+ } __packed;
+ 
++/* wmi_tlv_wow_enable_cmd::flags. WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW in the
++ * fw-api's wmi_unified.h: the host is entering WoW for a system suspend,
++ * not a runtime PM suspend of the bus.
++ */
++#define WMI_TLV_WOW_FLAG_SYSTEM_SUSPEND_WOW	BIT(5)
++
+ struct wmi_tlv_wow_host_wakeup_ind {
+ 	__le32 reserved;
+ } __packed;
+-- 
+2.53.0
+

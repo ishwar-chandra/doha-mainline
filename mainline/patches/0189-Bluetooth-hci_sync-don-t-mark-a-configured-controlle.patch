@@ -1,0 +1,66 @@
+From 07849752adc71ac0b5ddebf3e72dd85f73ada703 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 20 Dec 2026 07:10:21 +0000
+Subject: [PATCH] Bluetooth: hci_sync: don't mark a configured controller
+ unconfigured when setup fails
+
+hci_dev_setup_sync() treats the address as invalid when the driver set
+HCI_QUIRK_INVALID_BDADDR or HCI_QUIRK_USE_BDADDR_PROPERTY, and only
+clears that after the setup callback succeeded and set_bdaddr()
+programmed hdev->public_addr. If the setup fails, or set_bdaddr() does,
+the controller is marked HCI_UNCONFIGURED, even when user space has long
+configured a public address with MGMT_OP_SET_PUBLIC_ADDRESS.
+
+Quirks are never cleared, so a driver that set one of them on its first
+setup keeps it. With HCI_QUIRK_NON_PERSISTENT_SETUP the setup runs on
+every power on, and a single failure then turns a working, configured
+controller into an unconfigured one for good:
+
+- the controller moves from the mgmt index list to the unconfigured
+  index list, and user space that powers on configured controllers
+  (bluetoothd, Android's Bluetooth HAL) no longer sees it;
+- setting the same public address again does nothing, since
+  set_public_address() returns early when the address didn't change,
+  so nothing short of a reboot (or a different address) brings it back,
+  although is_configured() already reports the controller as
+  configured.
+
+Seen with hci_qca on a WCN3950 (Motorola Moto G8 Plus): a suspend that
+interrupts the setup makes it fail with "Reading QCA version information
+failed (-4)", and Bluetooth stays dead until the next boot. btqca sets
+HCI_QUIRK_USE_BDADDR_PROPERTY on the first setup because the chip comes
+up with its default address; the board's address is set from user space.
+
+A failed setup says nothing about the address. When a public address is
+configured and the driver can program it, keep the controller
+configured and let the power on fail with the setup's error; the next
+power on runs the setup again and programs the address. A controller
+without a public address is still marked unconfigured, as before.
+---
+ net/bluetooth/hci_sync.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index 638589f77..556c7e8b8 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -5705,6 +5705,16 @@ static int hci_dev_setup_sync(struct hci_dev *hdev)
+ 		}
+ 	}
+ 
++	/* If the setup or the programming of the address failed while a
++	 * public address is configured, the address is still valid:
++	 * marking the controller unconfigured here would hide it from the
++	 * configured index list until the address changes. Fail the power
++	 * on instead, so that the next one runs the setup again.
++	 */
++	if (ret && invalid_bdaddr && hdev->set_bdaddr &&
++	    bacmp(&hdev->public_addr, BDADDR_ANY))
++		invalid_bdaddr = false;
++
+ 	/* The transport driver can set these quirks before
+ 	 * creating the HCI device or in its setup callback.
+ 	 *
+-- 
+2.53.0
+

@@ -1,0 +1,126 @@
+From 26f683d1bc3b23b4e366146ac24fc5258ed65bce Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 07:28:14 +0000
+Subject: [PATCH 198/199] soc: qcom: motorola-doha-camera: enable the rear
+ camera on request
+
+CAMSS waits until the sensors at all its enabled endpoints have probed,
+and only then creates its media device. Were the new rear camera and its
+CAMSS endpoint enabled whenever the CCI is, an untested rear sensor
+driver that fails to probe, or isn't loaded, would take the working
+front camera down with it.
+
+So both stay disabled in the device tree, and the new "rear" parameter
+enables them, in one changeset, before the CCI and CAMSS are enabled.
+It is read at load time only: CAMSS reads its endpoints when it probes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/qcom/motorola-doha-camera.c | 61 ++++++++++++++++++++++++-
+ 1 file changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/qcom/motorola-doha-camera.c b/drivers/soc/qcom/motorola-doha-camera.c
+index 9a50c9621..41731d801 100644
+--- a/drivers/soc/qcom/motorola-doha-camera.c
++++ b/drivers/soc/qcom/motorola-doha-camera.c
+@@ -9,6 +9,11 @@
+  * the "camss" parameter is set, at load time or later through sysfs. A boot
+  * without the module never touches the camera hardware.
+  *
++ * The rear main camera and the CAMSS endpoint that leads to it are disabled
++ * on top of that, and only enabled when the "rear" parameter is set at load
++ * time: CAMSS waits for the sensors of all its enabled endpoints, so a rear
++ * sensor that doesn't probe would also keep the front camera from working.
++ *
+  * Once enabled, a node stays enabled until the next boot: unloading is not
+  * possible, as the drivers' remove paths are as untested as the rest.
+  *
+@@ -21,9 +26,10 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/of_graph.h>
+ 
+ static DEFINE_MUTEX(doha_camera_lock);
+-static struct of_changeset doha_cci_ocs, doha_camss_ocs;
++static struct of_changeset doha_cci_ocs, doha_camss_ocs, doha_rear_ocs;
+ static bool doha_camera_ready;	/* module init has run */
+ static bool doha_camss_done;
+ static bool camss;
+@@ -62,6 +68,48 @@ static int doha_camera_enable(const char *compatible, struct of_changeset *ocs)
+ 	return ret;
+ }
+ 
++/* The sensor and the CAMSS endpoint at the other end of its link */
++static int doha_rear_enable(void)
++{
++	struct device_node *np, *ep, *remote;
++	int ret;
++
++	np = of_find_compatible_node(NULL, NULL, "samsung,s5kgm1");
++	if (!np) {
++		pr_err("no rear camera node\n");
++		return -ENODEV;
++	}
++
++	ep = of_graph_get_endpoint_by_regs(np, -1, -1);
++	remote = ep ? of_graph_get_remote_endpoint(ep) : NULL;
++	of_node_put(ep);
++	if (!remote) {
++		pr_err("%pOF has no link\n", np);
++		ret = -ENODEV;
++		goto put_np;
++	}
++
++	pr_notice("enabling %pOF and %pOF\n", np, remote);
++
++	of_changeset_init(&doha_rear_ocs);
++	ret = of_changeset_update_prop_string(&doha_rear_ocs, np, "status",
++					      "okay");
++	if (!ret)
++		ret = of_changeset_update_prop_string(&doha_rear_ocs, remote,
++						      "status", "okay");
++	if (!ret)
++		ret = of_changeset_apply(&doha_rear_ocs);
++	if (ret) {
++		pr_err("failed to enable the rear camera: %d\n", ret);
++		of_changeset_destroy(&doha_rear_ocs);
++	}
++
++	of_node_put(remote);
++put_np:
++	of_node_put(np);
++	return ret;
++}
++
+ static int doha_camss_enable(void)
+ {
+ 	int ret;
+@@ -109,6 +157,10 @@ static const struct kernel_param_ops doha_camss_ops = {
+ module_param_cb(camss, &doha_camss_ops, &camss, 0644);
+ MODULE_PARM_DESC(camss, "Also enable CAMSS; can be set later, not cleared");
+ 
++static bool rear;
++module_param(rear, bool, 0444);
++MODULE_PARM_DESC(rear, "Also enable the rear main camera; at load time only");
++
+ static int __init doha_camera_init(void)
+ {
+ 	int ret;
+@@ -118,6 +170,13 @@ static int __init doha_camera_init(void)
+ 
+ 	guard(mutex)(&doha_camera_lock);
+ 
++	/* Before the CCI and CAMSS probe, which look at these nodes */
++	if (rear) {
++		ret = doha_rear_enable();
++		if (ret)
++			return ret;
++	}
++
+ 	ret = doha_camera_enable("qcom,sm6125-cci", &doha_cci_ocs);
+ 	if (ret)
+ 		return ret;
+-- 
+2.53.0
+

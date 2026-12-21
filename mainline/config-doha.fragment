@@ -289,6 +289,11 @@ CONFIG_V4L2_CCI=m
 CONFIG_V4L2_CCI_I2C=m
 CONFIG_I2C_QCOM_CCI=m
 CONFIG_VIDEO_QCOM_CAMSS=m
-# CONFIG_VIDEO_S5K2X5 is left out of this public copy: the driver (patch
-# 0159) needs s5k2x5-regs.h (patch 0158), which is not published.
+# CONFIG_VIDEO_S5K2X5 and CONFIG_VIDEO_S5KGM1 are left out of this public copy:
+# the drivers (patches 0159, 0197) need s5k2x5-regs.h (patch 0158) and
+# s5kgm1-regs.h (patch 0196), which are not published.
 CONFIG_QCOM_MOTOROLA_DOHA_CAMERA=m
+
+# Rear flash LED (#253): built in, so the torch works without a module load
+CONFIG_LEDS_CLASS_FLASH=y
+CONFIG_LEDS_QCOM_FLASH=y

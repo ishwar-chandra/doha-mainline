@@ -80,11 +80,13 @@ BOARD_KERNEL_CMDLINE += \
 # doha-audio-init starts the ADSP), so a USB audio device present at boot
 # would take slot 0 first (#194). An index of -2 is a slot mask without
 # bit 0: USB audio cards (snd-usb-audio, a module, not shipped yet) never
-# take card 0. One entry per USB audio card, the first 4 of them (more
-# at once is unlikely, and the boot image's 512-byte command line field
-# is nearly full: container-build.sh checks it).
+# take card 0. One entry per USB audio card: only the first one since
+# #302 (was 4), because the boot image's 512-byte command line field is
+# full (container-build.sh checks it) and the charging tests need
+# qcom_pmi632_charger.allow_control on it. snd-usb-audio isn't shipped
+# yet; when it is, a second USB audio card could take slot 0 again.
 BOARD_KERNEL_CMDLINE += \
-    snd_usb_audio.index=-2,-2,-2,-2
+    snd_usb_audio.index=-2
 
 # Partitions. doha has no super partition: system_a/b (3238002688) and
 # vendor_a/b (620756992) are physical partitions in the GPT. Retrofit

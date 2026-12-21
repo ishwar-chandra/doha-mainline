@@ -32,6 +32,13 @@ echo "$m" >> "$R/loaded"
 mkdir -p "$R/sys/module/motorola_doha_camera/parameters" "$R/sys/class/video4linux/v4l-subdev0"
 [ -e "$R/no-sensor" ] || mkdir -p "$R/sys/bus/i2c/drivers/s5k2x5/1-0010"
 echo s5k2x5 > "$R/sys/class/video4linux/v4l-subdev0/name"
+if [ -e "$R/props/persist.vendor.doha.camera.rear" ] && [ "$(cat "$R/props/persist.vendor.doha.camera.rear")" = 1 ]; then
+	# the parameter is the third word of the call: rear=1 or not at all
+	[ "${2:-}" = rear=1 ] || echo "rear without rear=1" >> "$R/bad"
+	[ -e "$R/no-rear" ] || mkdir -p "$R/sys/bus/i2c/drivers/s5kgm1/2-0010"
+	mkdir -p "$R/sys/class/video4linux/v4l-subdev1"
+	echo s5kgm1 > "$R/sys/class/video4linux/v4l-subdev1/name"
+fi
 touch "$R/dev/media0"
 S
 cat > "$W/bin/fsync" <<'S'
@@ -72,6 +79,10 @@ phone; echo 0 > "$R/props/persist.vendor.doha.camera"; run; expect "off by the p
 phone; touch "$MARKER"; run; expect "last attempt hung" blocked yes no
 phone; touch "$R/full"; run; expect "/data is full" failed no no
 phone; echo xx > "$R/sys/kernel/notes"; run; expect "other kernel, hardware untouched" failed no no
+phone; echo 1 > "$R/props/persist.vendor.doha.camera.rear"; run; expect "rear camera too" ready no yes
+grep -qx s5kgm1 "$R/loaded" || { echo "FAILED: s5kgm1 not loaded"; failed=1; }
+phone; run; ! grep -qx s5kgm1 "$R/loaded" || { echo "FAILED: s5kgm1 loaded without the property"; failed=1; }
+phone; echo 1 > "$R/props/persist.vendor.doha.camera.rear"; touch "$R/no-rear"; run; expect "rear sensor missing" failed yes yes
 phone; touch "$R/no-sensor"; run; expect "no sensor" failed yes yes
 run; expect "no sensor, next boot (loaded check)" failed yes yes
 # A HAL that stops in its first minute: tried again at the next boots, off

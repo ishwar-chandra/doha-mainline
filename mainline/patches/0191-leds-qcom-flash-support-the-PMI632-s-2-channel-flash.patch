@@ -1,0 +1,44 @@
+From 448342cf1dba7e530690fb8812fa63774944f56e Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 20 Dec 2026 09:46:46 +0000
+Subject: [PATCH 2/3] leds: qcom-flash: support the PMI632's 2-channel flash
+ module (subtype 0x5)
+
+On doha the module reports subtype 0x5 and the probe failed with 'not yet
+supported'. This maps it to the PMI8998 register layout with two channels. Only the
+ITARGET, module enable and channel enable registers (0x43/0x44/0x46/0x4c)
+are confirmed by register dumps on the PMI632; the thermal thresholds,
+TORCH_CLAMP, IRESOLUTION and OTST derating values are PMI8998's and not
+verified on this chip. Torch tested by eye, strobe untested.
+---
+ drivers/leds/flash/leds-qcom-flash.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/leds/flash/leds-qcom-flash.c b/drivers/leds/flash/leds-qcom-flash.c
+index 4e62a210c..fa528d3cb 100644
+--- a/drivers/leds/flash/leds-qcom-flash.c
++++ b/drivers/leds/flash/leds-qcom-flash.c
+@@ -23,6 +23,7 @@
+ #define FLASH_SUBTYPE_REG		0x05
+ #define FLASH_SUBTYPE_3CH_PM8150_VAL	0x04
+ #define FLASH_SUBTYPE_3CH_PMI8998_VAL	0x03
++#define FLASH_SUBTYPE_2CH_PMI632_VAL	0x05
+ #define FLASH_SUBTYPE_4CH_VAL		0x07
+ 
+ #define FLASH_STS_3CH_OTST1		BIT(0)
+@@ -885,9 +886,10 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
+ 				    GFP_KERNEL);
+ 		if (!regs)
+ 			return -ENOMEM;
+-	} else if (val == FLASH_SUBTYPE_3CH_PMI8998_VAL) {
++	} else if (val == FLASH_SUBTYPE_3CH_PMI8998_VAL ||
++		   val == FLASH_SUBTYPE_2CH_PMI632_VAL) {
+ 		flash_data->hw_type = QCOM_MVFLASH_3CH;
+-		flash_data->max_channels = 3;
++		flash_data->max_channels = val == FLASH_SUBTYPE_2CH_PMI632_VAL ? 2 : 3;
+ 		regs = devm_kmemdup(dev, mvflash_3ch_pmi8998_regs,
+ 				    sizeof(mvflash_3ch_pmi8998_regs), GFP_KERNEL);
+ 		if (!regs)
+-- 
+2.53.0
+

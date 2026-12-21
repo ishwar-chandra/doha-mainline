@@ -1,0 +1,421 @@
+From 5f397b100e6ef4a45e3eb10a3f44972b6361e7a1 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 11:01:25 +0000
+Subject: [PATCH 200/200] power: supply: qcom_pmi632_charger: level from OCV and
+ software charge counting
+
+The battery level comes from the loaded voltage: it reads 9-13 % at 3.70 V
+under load where LineageOS said ~39 % and jumps with every load change
+(#302). Since patch 0194 the driver reads QG's battery current, so a level
+from a known start point plus the charge used is possible without any of
+Qualcomm's closed algorithm.
+
+Start from QG's S7 power-on OCV through the existing OCV table (ATL
+profile, 25 C), unless it disagrees by more than 10 points with VBAT
+corrected for the load by a constant 150 mOhm (S7 is from the last cold
+power-on; a warm reboot doesn't renew it). Then integrate the S2 average
+current every 10 s against the design capacity of 4000 mAh. At rest
+(|I| < 20 mA for 5 min) VBAT is the OCV and the count moves towards it by
+1/8 per poll; a new S3 good OCV resets it. Charge used in suspend is not
+counted (the monotonic clock stops); those two re-anchors correct it.
+charge_counter now reports the count. Without QG currents the level
+falls back to the VBAT estimate as before; the 0 % rule is unchanged.
+
+Two review risks from patch 0194: voltage_ocv is a stored value, so it is
+no longer hidden while the samples look frozen, and the frozen check runs
+every 10 s (18 polls = 3 min) and also compares QG's FIFO count, so a quiet
+battery (current 0, same voltage) can't be taken for a stopped QG so easily.
+
+Still read only: no QG, hold, IRQ or SDAM write, nothing stored across
+boots.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 236 ++++++++++++++++++---
+ 1 file changed, 210 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index e0a31170c..043c7767f 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -156,8 +156,11 @@
+ #define QG_V_NV_PER_LSB		194637LL
+ #define QG_I_5A_NA_PER_LSB	152588LL
+ #define QG_I_10A_NA_PER_LSB	305176LL
+-/* LAST_ADC V and I raw unchanged for this many notify periods: not sampling */
+-#define QG_STALE_PERIODS	3
++/*
++ * LAST_ADC V and I and the FIFO count unchanged for this many coulomb
++ * counter polls (3 min): not sampling
++ */
++#define QG_STALE_POLLS		18
+ 
+ /* CHGR_STATUS_1 charger states */
+ enum {
+@@ -282,6 +285,29 @@ static const struct {
+ #define VBAT_PLAUSIBLE_MIN_UV	2500000
+ #define VBAT_PLAUSIBLE_MAX_UV	4700000
+ 
++/*
++ * Software coulomb counter (#302 step 2). QG has no hardware counter, so
++ * the S2 average current is integrated every CC_PERIOD (trapezoid, time
++ * from the monotonic clock, which stops in suspend: charge used in suspend
++ * is not counted, only corrected by the rest and S3 OCV re-anchors below).
++ * Start: the S7 power-on OCV through the OCV table, unless it disagrees by
++ * more than CC_START_MAX_DIFF points with the VBAT estimate (it is from the
++ * last cold power-on, which a warm reboot doesn't renew). VBAT estimate:
++ * vbat - ibat x CC_R_MOHM, a constant resistance (guess from the ~80 mV
++ * sag at 0.5-1 A in #302 comment 12221). At rest (|avg I| and |last I|
++ * below CC_REST_UA for CC_REST_POLLS polls in a row) VBAT is the OCV, and
++ * the count moves 1/CC_REST_DIV of the way to it per poll. A new S3 good
++ * OCV (taken by QG after deep sleep) resets the count to it.
++ * Full capacity: the design 4000 mAh (profile FCC 3891-4128 mAh by
++ * temperature), no learning, nothing stored: every boot starts again.
++ */
++#define CC_PERIOD		msecs_to_jiffies(10000)
++#define CC_R_MOHM		150
++#define CC_START_MAX_DIFF	10
++#define CC_REST_UA		20000
++#define CC_REST_POLLS		30
++#define CC_REST_DIV		8
++
+ enum pmi632_control {
+ 	CTRL_HANDS_OFF,	/* never touched, bootloader state */
+ 	CTRL_ON,	/* charging under our limits (may be paused) */
+@@ -312,12 +338,13 @@ struct pmi632_chg {
+ 	struct power_supply *bat_psy;
+ 	struct delayed_work monitor;
+ 	struct delayed_work notify;	/* uevents when the level or status moved */
++	struct delayed_work cc_work;	/* coulomb counter, QG only */
+ 	int last_cap, last_status, last_online;
+ 
+ 	/* QG, read only; qg_na_per_lsb = 0: not used */
+ 	long long qg_na_per_lsb;
+-	unsigned int qg_last_v, qg_last_i;	/* raw, for the stale check */
+-	int qg_same;			/* notify periods without a change */
++	unsigned int qg_last_v, qg_last_i, qg_last_fifo; /* stale check */
++	int qg_same;			/* polls without a change */
+ 	bool qg_stale;
+ 
+ 	struct mutex lock;	/* control state, register writes, capacity */
+@@ -330,6 +357,15 @@ struct pmi632_chg {
+ 	int fv_uv;		/* user request, clamped */
+ 	int capacity;		/* last one reported, 0 = none yet or empty */
+ 	time64_t empty_since;	/* boottime of the first low read, 0 = none */
++
++	/* coulomb counter, under lock; cc_valid false: level from VBAT */
++	bool cc_valid;
++	bool cc_started;	/* once: the S7 PON OCV is used only at the first start */
++	s64 cc_nah;		/* charge left, nAh */
++	s64 cc_last_ns;		/* ktime_get_ns() of the last poll */
++	int cc_last_ua;		/* S2 average current at the last poll */
++	int cc_rest;		/* polls in a row at rest */
++	int cc_s3_raw;		/* S3 good OCV raw at the last poll */
+ 	char reason[96];	/* why paused or switched off */
+ };
+ 
+@@ -1041,6 +1077,7 @@ static const enum power_supply_property pmi632_bat_qg_props[] = {
+ };
+ 
+ #define BAT_DESIGN_UAH		4000000
++#define BAT_DESIGN_NAH		(BAT_DESIGN_UAH * 1000LL)
+ 
+ static int pmi632_qg_raw(struct pmi632_chg *chg, u16 off, unsigned int *raw)
+ {
+@@ -1092,20 +1129,25 @@ static int pmi632_qg_ua(struct pmi632_chg *chg, int raw)
+ 	return div_s64(chg->qg_na_per_lsb * raw, 1000);
+ }
+ 
+-/* -ENODATA once QG stops sampling (QG_OK clear or frozen samples) */
++/*
++ * Currents: -ENODATA once QG stops sampling (QG_OK clear or frozen
++ * samples). The power-on OCV is a stored value, so it stays readable.
++ */
+ static int pmi632_qg_get(struct pmi632_chg *chg, enum power_supply_property psp,
+ 			 int *val)
+ {
+ 	unsigned int st1;
+ 	int raw, ret;
+ 
+-	if (READ_ONCE(chg->qg_stale))
+-		return -ENODATA;
+-	ret = regmap_read(chg->regmap, QG_BASE + QG_STATUS1, &st1);
+-	if (ret)
+-		return ret;
+-	if (!(st1 & QG_OK_BIT))
+-		return -ENODATA;
++	if (psp != POWER_SUPPLY_PROP_VOLTAGE_OCV) {
++		if (READ_ONCE(chg->qg_stale))
++			return -ENODATA;
++		ret = regmap_read(chg->regmap, QG_BASE + QG_STATUS1, &st1);
++		if (ret)
++			return ret;
++		if (!(st1 & QG_OK_BIT))
++			return -ENODATA;
++	}
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+@@ -1132,35 +1174,41 @@ static int pmi632_qg_get(struct pmi632_chg *chg, enum power_supply_property psp,
+ }
+ 
+ /*
+- * Called from the notify work: if the last single V and I samples haven't
+- * changed for QG_STALE_PERIODS periods, QG isn't sampling (e.g. a set-up
+- * step downstream does was never done, unverified) and the QG properties
+- * read -ENODATA from then on, until the samples move again.
++ * Called every coulomb counter poll: if the last single V and I samples
++ * and the FIFO count haven't changed for QG_STALE_POLLS polls, QG isn't
++ * sampling (e.g. a set-up step downstream does was never done, unverified)
++ * and the QG currents read -ENODATA from then on, until the samples move
++ * again. Polling every 10 s, not once a minute, makes a false "frozen" from
++ * a quiet battery (current 0, same voltage) far less likely.
+  */
+ static void pmi632_qg_check(struct pmi632_chg *chg)
+ {
+-	unsigned int v, i;
++	unsigned int v, i, st3, fifo;
+ 
+ 	if (!chg->qg_na_per_lsb)
+ 		return;
+ 	if (pmi632_qg_raw(chg, QG_LAST_ADC_V, &v) ||
+-	    pmi632_qg_raw(chg, QG_LAST_ADC_I, &i))
++	    pmi632_qg_raw(chg, QG_LAST_ADC_I, &i) ||
++	    regmap_read(chg->regmap, QG_BASE + QG_STATUS3, &st3))
+ 		return;
+-	if (v != chg->qg_last_v || i != chg->qg_last_i) {
++	fifo = FIELD_GET(QG_COUNT_FIFO_RT_MASK, st3);
++	if (v != chg->qg_last_v || i != chg->qg_last_i ||
++	    fifo != chg->qg_last_fifo) {
+ 		chg->qg_last_v = v;
+ 		chg->qg_last_i = i;
++		chg->qg_last_fifo = fifo;
+ 		chg->qg_same = 0;
+ 		if (READ_ONCE(chg->qg_stale))
+ 			dev_info(chg->dev, "QG samples moving again\n");
+ 		WRITE_ONCE(chg->qg_stale, false);
+-	} else if (++chg->qg_same == QG_STALE_PERIODS && !READ_ONCE(chg->qg_stale)) {
++	} else if (++chg->qg_same == QG_STALE_POLLS && !READ_ONCE(chg->qg_stale)) {
+ 		dev_warn(chg->dev, "QG samples frozen (V %#x I %#x): no current readings\n",
+ 			 v, i);
+ 		WRITE_ONCE(chg->qg_stale, true);
+ 	}
+ }
+ 
+-/* Rough, from the loaded voltage: wrong while charging or under load */
++/* From the OCV; rough from the loaded voltage, wrong while charging or under load */
+ static int pmi632_capacity(int uv)
+ {
+ 	int i;
+@@ -1179,6 +1227,132 @@ static int pmi632_capacity(int uv)
+ 	return 0;
+ }
+ 
++static int pmi632_cc_pct(struct pmi632_chg *chg)
++{
++	return DIV_ROUND_CLOSEST_ULL(chg->cc_nah * 100, BAT_DESIGN_NAH);
++}
++
++static s64 pmi632_cc_nah(int pct)
++{
++	return div_s64(BAT_DESIGN_NAH * pct, 100);
++}
++
++static bool pmi632_uv_plausible(int uv)
++{
++	return uv >= VBAT_PLAUSIBLE_MIN_UV && uv <= VBAT_PLAUSIBLE_MAX_UV;
++}
++
++/* Under lock. Sets cc_valid if there is a start point. */
++static void pmi632_cc_start(struct pmi632_chg *chg, int ua)
++{
++	int raw, pon_uv = 0, pon_pct = -1, vbat, est_uv, est_pct = -1, pct;
++
++	if (!chg->cc_started &&
++	    !pmi632_qg_read16(chg, QG_S7_PON_OCV_V, false, &raw) &&
++	    pmi632_uv_plausible(pmi632_qg_uv(raw))) {
++		pon_uv = pmi632_qg_uv(raw);
++		pon_pct = pmi632_capacity(pon_uv);
++	}
++	if (!pmi632_iio(chg->vbat, &vbat) && pmi632_uv_plausible(vbat)) {
++		/* ua < 0 while discharging: the OCV is above VBAT */
++		est_uv = vbat - (int)div_s64((s64)ua * CC_R_MOHM, 1000);
++		est_pct = pmi632_capacity(est_uv);
++	}
++	if (pon_pct >= 0 &&
++	    (est_pct < 0 || abs(pon_pct - est_pct) <= CC_START_MAX_DIFF))
++		pct = pon_pct;
++	else if (est_pct >= 0)
++		pct = est_pct;
++	else
++		return;
++
++	dev_info(chg->dev, "coulomb counter starts at %d %% (PON OCV %d uV = %d %%, VBAT %d uV at %d uA = %d %%)\n",
++		 pct, pon_uv, pon_pct, est_pct >= 0 ? vbat : 0, ua, est_pct);
++	chg->cc_nah = pmi632_cc_nah(pct);
++	chg->cc_valid = true;
++	chg->cc_started = true;
++	chg->cc_rest = 0;
++	if (pmi632_qg_read16(chg, QG_S3_GOOD_OCV_V, false, &chg->cc_s3_raw))
++		chg->cc_s3_raw = -1;
++}
++
++/*
++ * One poll of the coulomb counter (see CC_PERIOD). Reads QG and ADC5 only.
++ * Without QG currents (stale, QG_OK clear) it stops, and the level goes
++ * back to the VBAT estimate until it can start again from VBAT.
++ */
++static void pmi632_cc_update(struct pmi632_chg *chg)
++{
++	s64 now = ktime_get_ns(), dt_ms, target;
++	int ua, last_ua, raw, uv, ret;
++
++	if (!chg->qg_na_per_lsb)
++		return;
++	ret = pmi632_qg_get(chg, POWER_SUPPLY_PROP_CURRENT_AVG, &ua);
++	if (!ret)
++		ret = pmi632_qg_get(chg, POWER_SUPPLY_PROP_CURRENT_NOW, &last_ua);
++
++	mutex_lock(&chg->lock);
++	if (ret) {
++		if (chg->cc_valid)
++			dev_warn(chg->dev, "coulomb counter stops (%d): level from VBAT\n",
++				 ret);
++		chg->cc_valid = false;
++		goto out;
++	}
++	if (!chg->cc_valid) {
++		pmi632_cc_start(chg, ua);
++		goto stamp;
++	}
++
++	dt_ms = div_s64(now - chg->cc_last_ns, NSEC_PER_MSEC);
++	chg->cc_nah += div_s64(((s64)ua + chg->cc_last_ua) * dt_ms, 2 * 3600);
++	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
++
++	/* A new S3 good OCV: QG measured the battery at rest after deep sleep */
++	if (!pmi632_qg_read16(chg, QG_S3_GOOD_OCV_V, false, &raw) &&
++	    chg->cc_s3_raw >= 0 && abs(raw - chg->cc_s3_raw) > 2 &&
++	    pmi632_uv_plausible(pmi632_qg_uv(raw))) {
++		int pct = pmi632_capacity(pmi632_qg_uv(raw));
++
++		dev_info(chg->dev, "coulomb counter: S3 good OCV %d uV, %d %% -> %d %%\n",
++			 pmi632_qg_uv(raw), pmi632_cc_pct(chg), pct);
++		chg->cc_nah = pmi632_cc_nah(pct);
++		chg->cc_s3_raw = raw;
++	}
++
++	if (abs(ua) < CC_REST_UA && abs(last_ua) < CC_REST_UA) {
++		if (chg->cc_rest < CC_REST_POLLS)
++			chg->cc_rest++;
++	} else {
++		chg->cc_rest = 0;
++	}
++	if (chg->cc_rest >= CC_REST_POLLS &&
++	    !pmi632_iio(chg->vbat, &uv) && pmi632_uv_plausible(uv)) {
++		target = pmi632_cc_nah(pmi632_capacity(uv));
++		chg->cc_nah += div_s64(target - chg->cc_nah, CC_REST_DIV);
++	}
++
++	if (pmi632_status(chg) == POWER_SUPPLY_STATUS_FULL)
++		chg->cc_nah = BAT_DESIGN_NAH;
++	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
++stamp:
++	chg->cc_last_ns = now;
++	chg->cc_last_ua = ua;
++out:
++	mutex_unlock(&chg->lock);
++}
++
++static void pmi632_cc_poll(struct work_struct *work)
++{
++	struct pmi632_chg *chg = container_of(work, struct pmi632_chg,
++					      cc_work.work);
++
++	pmi632_qg_check(chg);
++	pmi632_cc_update(chg);
++	queue_delayed_work(system_wq, &chg->cc_work, CC_PERIOD);
++}
++
+ /*
+  * Never an error, and never 0 from a failed, implausible or single low read
+  * (see VBAT_EMPTY_UV). Without any good read yet it is 1: low enough to be
+@@ -1197,12 +1371,12 @@ static int pmi632_bat_capacity(struct pmi632_chg *chg)
+ 	}
+ 	now = ktime_get_boottime_seconds();
+ 	if (ret) {
+-		cap = max(chg->capacity, 1);
++		cap = max(chg->cc_valid ? pmi632_cc_pct(chg) : chg->capacity, 1);
+ 		dev_warn_ratelimited(chg->dev, "no battery voltage (%d), capacity stays at %d\n",
+ 				     ret, cap);
+ 	} else if (uv >= VBAT_EMPTY_UV) {
+ 		chg->empty_since = 0;
+-		cap = max(pmi632_capacity(uv), 1);
++		cap = max(chg->cc_valid ? pmi632_cc_pct(chg) : pmi632_capacity(uv), 1);
+ 	} else {
+ 		if (!chg->empty_since)
+ 			chg->empty_since = max(now, 1);
+@@ -1272,11 +1446,15 @@ static int pmi632_bat_get(struct power_supply *psy,
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+ 		/*
+-		 * Not a measured count (QG has no coulomb counter): the
++		 * The software coulomb counter's charge left; without it the
+ 		 * level times the design capacity, as downstream reports it
+ 		 * (full_soc x charge_full).
+ 		 */
+-		val->intval = pmi632_bat_capacity(chg) * (BAT_DESIGN_UAH / 100);
++		mutex_lock(&chg->lock);
++		ret = chg->cc_valid ? (int)div_s64(chg->cc_nah, 1000) : -1;
++		mutex_unlock(&chg->lock);
++		val->intval = ret >= 0 ? ret :
++			      pmi632_bat_capacity(chg) * (BAT_DESIGN_UAH / 100);
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_TEMP:
+ 		return pmi632_bat_temp(chg, &val->intval);
+@@ -1391,6 +1569,7 @@ static void pmi632_qg_probe(struct pmi632_chg *chg)
+ 	}
+ 	chg->qg_last_v = lv;
+ 	chg->qg_last_i = li & 0xffff;
++	chg->qg_last_fifo = FIELD_GET(QG_COUNT_FIFO_RT_MASK, st3);
+ 	chg->qg_na_per_lsb = na;
+ }
+ 
+@@ -1424,7 +1603,6 @@ static void pmi632_notify(struct work_struct *work)
+ 					      notify.work);
+ 	int cap, status, online;
+ 
+-	pmi632_qg_check(chg);
+ 	cap = pmi632_bat_capacity(chg);
+ 	status = pmi632_status(chg);
+ 	online = pmi632_usb_online(chg);
+@@ -1454,6 +1632,7 @@ static void pmi632_stop(void *data)
+ 	mutex_unlock(&chg->lock);
+ 	cancel_delayed_work_sync(&chg->monitor);
+ 	cancel_delayed_work_sync(&chg->notify);
++	cancel_delayed_work_sync(&chg->cc_work);
+ }
+ 
+ static int pmi632_chg_probe(struct platform_device *pdev)
+@@ -1476,6 +1655,7 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 		return ret;
+ 	INIT_DELAYED_WORK(&chg->monitor, pmi632_monitor);
+ 	INIT_DEFERRABLE_WORK(&chg->notify, pmi632_notify);
++	INIT_DEFERRABLE_WORK(&chg->cc_work, pmi632_cc_poll);
+ 	platform_set_drvdata(pdev, chg);
+ 
+ 	chg->regmap = dev_get_regmap(dev->parent, NULL);
+@@ -1537,6 +1717,10 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 	ret = devm_add_action_or_reset(dev, pmi632_stop, chg);
+ 	if (ret)
+ 		return ret;
++	if (chg->qg_na_per_lsb) {
++		pmi632_cc_update(chg);
++		queue_delayed_work(system_wq, &chg->cc_work, CC_PERIOD);
++	}
+ 	chg->last_cap = pmi632_bat_capacity(chg);
+ 	chg->last_status = pmi632_status(chg);
+ 	chg->last_online = pmi632_usb_online(chg);
+-- 
+2.53.0
+

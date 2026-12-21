@@ -403,6 +403,172 @@ Owner checks afterwards (need the owner, the first makes sound):
   them; mounting each phone's own `bluetooth` partition would remove
   the copy (as for the GPU zap shader, `ANDROID-USERSPACE.md` section 16).
 
+## Bluetooth across s2idle (#331)
+
+### Symptom
+
+After the first s2idle (or the eighth, with part of the fixes) the
+controller stops answering. The first HCI command after the resume,
+e.g. the `LE_ENERGY_INFO` probe from `dumpsys batterystats`, times out
+(`Timed out waiting for LE_ENERGY_INFO(0xfd59) for 2000ms`), dmesg shows
+`wake retransmit timeout in 1 state` and `send hci ibs cmd 0xfd` every
+120 ms, then `QCA preshutdown_cmd failed (-110)` and failing
+`Reading QCA version information` retries. The stack never recovers.
+
+### Cause chain
+
+Three separate problems, found in this order:
+
+1. **UART pins had no sleep state, and nothing could wake the host.**
+   uart9 had no `sleep` pinctrl state, so with the port suspended TX
+   floated (the chip can read that as a break), and the RX line had no
+   wake interrupt. hci_qca's power-off was also a no-op for the WCN3950.
+2. **The wake IRQ request muxed RX away from the UART.** Requesting
+   the gpio13 wake IRQ muxes the pin to GPIO (`msm_gpio_irq_reqres`)
+   after the driver core applied "default". The runtime resume in probe
+   selects "default" again, but `pinctrl_select_state` skips a state it
+   thinks is current. hci_qca opens the port inside `uart_add_one_port`
+   and the open serdev keeps the SE runtime active, so RX was never
+   muxed back: BT was dead at boot (`0xfc00 tx timeout`).
+3. **The real killer: the geni ISR gives up on a suspended port.**
+   `uart_suspend_port()` sets `uport->suspended` before `stop_rx()` and
+   `shutdown()` quiesce the SE, and the IRQ stays enabled until
+   `shutdown()`'s `disable_irq()`. `qcom_geni_serial_isr()` returned
+   IRQ_NONE for a suspended port without clearing the status, so a
+   status bit pending in that window (the RX cancel/abort status that
+   `stop_rx_dma` leaves, or a byte from the chip) kept the level
+   interrupt asserted until the spurious-IRQ detector disabled the line
+   for good: `irq 171: nobody cared` from `qcom_geni_serial_suspend`,
+   then `Disabling IRQ #171`. After the resume TX still worked, so the
+   wake indications went out, but no RX was handled again and the
+   chip's wake acknowledgements were lost. The chip was fine.
+
+### Patches (mainline/patches, kernel branch `bt-331`)
+
+- **0184** (dts, sm6125): `uart9` sleep pin state, all four pins as
+  GPIO: CTS bus-hold, RTS pull-down, TX and RX pull-up, so TX no longer
+  floats while the port is suspended. It also changes the biases of the
+  existing `default` state: TX pull-up and RTS pull-down (both were
+  `bias-disable`); CTS pull-down and RX pull-up are unchanged.
+- **0185** (dts, doha): second interrupt for uart9, gpio13 (RX, falling
+  edge) as wake interrupt (`interrupts-extended`, as `qrb4210-rb2.dts`).
+- **0186** (hci_qca): add the WCN3950 to both switches in
+  `qca_power_off()`, like the other WCN399x chips. Before, the WCN3950
+  fell to `default` in both: the first sends nothing (no 2400 baud power
+  pulse), the second calls `gpiod_set_value_cansleep(bt_en, 0)` with
+  `bt_en` NULL on doha (no enable GPIO), a no-op, so the regulators
+  stayed on and a setup retry never power-cycled the chip. Now, without
+  a power sequencer (doha has none), power-off sends the 2400 baud
+  power-off pulse (only while `HCI_UART_PROTO_READY` is set, as for the
+  others) and then `qca_regulator_disable()`.
+- **0187** (qcom_geni_serial): right after the wake IRQ request, select
+  the sleep state and then the default state again. The second call
+  (`pinctrl_pm_select_default_state()`) is the one that writes
+  "default" to the hardware: the current state is then "sleep", so the
+  pinctrl core doesn't skip it, and RX is back on the UART at once,
+  whether or not the port runtime resumes later (p331g relied on the
+  runtime resume in probe; p331h does it explicitly). Errors fail probe.
+  Cures the boot failure (cause 2).
+- **0188** (qcom_geni_serial): for a suspended DMA-mode port that is
+  runtime active (`pm_runtime_get_if_active()`, so not while a runtime
+  suspend may already have gated the SE clocks), the ISR clears the
+  M/S/DMA TX/DMA RX status under the port lock and returns
+  IRQ_HANDLED. FIFO-mode ports (the console) keep IRQ_NONE: their RX
+  watermark is a level that would re-fire after a clear, and
+  `stop_rx_fifo()` clears its own status. The port lock keeps the clear
+  out of `stop_rx_dma()`'s polls. Cures the s2idle failure (cause 3).
+  Generic, so upstreamable.
+
+### Test results
+
+Images were built from the same ramdisk and dtb with only the kernel
+replaced. Logs are in `~/doha/mainline/logs/p331{c,d,e,f,g}`, analysis in
+`~/doha/mainline/m5-orchestration/research/bt-331-*.md`.
+
+| Run | Kernel | Result |
+|---|---|---|
+| p331c | 0184-0186 | BT dead at boot (cause 2); no suspend tested |
+| p331d | + 0187 | boots fine; 4 of 4 cycles fine (stopped by a script bug, not by BT) |
+| p331e | 0184-0187 | 7 cycles fine, cycle 8 fails (`nobody cared`) |
+| p331f | none (control) | fails at the first suspend |
+| p331g | 0184-0188 | **20 of 20 cycles pass** |
+| p331h | 0184-0188 after review (0187 selects default itself, 0188 DMA-only with `pm_runtime_get_if_active()`) | not tested yet |
+
+p331g: 0 times `nobody cared` or `Disabling IRQ`, 0 `wake retransmit
+timeout`, 0 `tx timeout`, 0 `on_hci_timeout` in logcat; every probe moved
+`ibs_sent_wakes` and `ibs_recv_wake_acks` by exactly one (5 to 25 each),
+`tx_ibs_state` and `rx_ibs_state` 0 after each probe. Cycles 1 and 20
+suspended by themselves, 2-19 were forced with `echo mem` (see open
+items); all were s2idle. 20 cycles at a 60 s wake alarm is a sample, not
+proof for every timing. Tested on the XT2019-1 test unit only.
+
+### Test method
+
+A script runs on the phone, detached (`setsid nohup`), because adbd is
+stopped and the USB gadget dropped (a UDC bound to the host keeps the
+SoC awake). It first requires that BT really is up (`QCA setup on UART
+is completed` and the adapter `ON`), then per cycle: arm an rtc alarm,
+release the script's wakelock, wait up to 25 s for a real suspend (else
+force `echo mem > /sys/power/state`), then probe the chip with
+`dumpsys batterystats --checkin`. A cycle fails on `nobody cared` /
+`Disabling IRQ` in dmesg, `ibs_sent_wakes` rising without
+`ibs_recv_wake_acks`, no IBS counter moving at all (the probe never
+reached the chip: "no timeout logged" is not a pass), or HCI timeouts in
+logcat or dmesg. The counters are in
+`/sys/kernel/debug/bluetooth/hci0/ibs` (mount debugfs first), and
+`dyndbg` is switched on for `hci_qca.c` and `qcom_geni_serial.c`. The
+host side pushes the script, waits for `DONE` while adb is away and pulls
+the logs. Scripts: `~/doha/mainline/logs/p331g/tools/p331g.sh` and
+`p331g-host.sh`. They are not copied into `mainline/android/` because
+they hard-code the p331g names, the doha bring-up helper
+(`doha_return.sh`) and the host's log paths; for a generic natural-sleep
+check see `mainline/android/sleep-check.sh`.
+
+### Open items (#334)
+
+- Android userspace doesn't autosuspend in these runs
+  (`mHalAutoSuspendModeEnabled=false`, `mStayOn=true`), so most cycles
+  were forced. Not a bug: the test image's stay-on-while-plugged-in
+  (`svc power stayon usb`); BT test scripts now run `svc power stayon
+  false` and `settings put global stay_on_while_plugged_in 0` first.
+- sepolicy: `system_suspend` is denied on `4c90000.serial/wakeup`; a
+  `genfscon` line with `sysfs_wakeup` is missing (harmless). Done in
+  commit ecac4f2.
+- The BT HAL did not survive losing the UART interrupt.
+  A failed controller setup (e.g. `Reading QCA version information
+  failed (-4)` when s2idle interrupts it) left BT dead until reboot,
+  for two reasons, each with a patch (tested in p334a, below):
+  - Kernel patch 0189: `hci_dev_setup_sync()` marked `hci0`
+    `HCI_UNCONFIGURED` after any failed setup, because btqca keeps
+    `HCI_QUIRK_USE_BDADDR_PROPERTY` from the first setup and the
+    address is only programmed after a successful one. An
+    unconfigured controller is left out of the mgmt index list that
+    the HAL polls, and rerunning `doha_btaddr` with the same address
+    is a no-op in `set_public_address()`. With the patch, a failed
+    setup with a configured public address only fails that power on;
+    the next one (`HCI_QUIRK_NON_PERSISTENT_SETUP`) runs the setup
+    again and programs the address.
+  - AOSP patch `hardware/interfaces/0009`: `BluetoothHci::initialize()`
+    reported `UNABLE_TO_OPEN_INTERFACE` (and `ALREADY_INITIALIZED`)
+    without returning, then watched fd -1 and FORTIFY aborted the HAL
+    in `FD_SET`. It now returns after reporting the error.
+- A dead controller holds the `bluetooth_gd_timer` wake lock and blocks
+  suspend. Cause: the stack takes it at start and calls the HAL's
+  `initialize()` synchronously; its 3 s init timeout starts only after
+  that call returns, so a HAL stuck waiting for `hci0` holds the lock
+  with no timeout. Fixed by the two patches above (the HAL no longer
+  waits for a controller that never comes back).
+- **p334a (2026-12-20), image `p334a-t3600-enforcing-adbkey`, all 9
+  steps PASS:** baseline, HAL `kill -9` (BT on after 4 s, new HAL pid),
+  serdev unbind/bind (on after 2 s), and 6 rounds of `enable` followed
+  0.2 s (0.4 s in the last round) later by a forced s2idle. Round C1
+  hit the failure the patches are for (`Reading QCA version information
+  failed (-4)` x4) and BT still came on, 1 s after resume. No `FD_SET`
+  abort, `bluetooth_gd_timer` inactive after every step. Logs
+  `~/doha/mainline/logs/p334a/`, scripts in its `tools/`.
+- The WCN3950 power-off only drops BT's votes on LDOs it shares with
+  Wi-Fi, so they stay on while Wi-Fi runs.
+
 ## Variant safety
 
 Every G8 Plus should have the same Bluetooth hardware: the downstream
@@ -438,9 +604,8 @@ What could differ on another unit:
   At 3.2 Mbaud the SE clock is about 51 MHz; other SoCs' QUP OPP
   tables need only the lowest CX corner for that, and the runs showed
   no UART errors. To add for all SM6125 QUP nodes when upstreaming.
-- Wake-up: the downstream UART uses gpio13 (RX) as a wake interrupt;
-  needed once suspend works (`interrupts-extended` with the tlmm
-  interrupt, as `qrb4210-rb2.dts`).
+- Wake-up: done in #331 (gpio13 as RX wake interrupt, sleep pin
+  state); see "Bluetooth across s2idle" above.
 - Upstreaming: patch 0036 is generic SM6125; patch 0037 with the l17
   change. Both have no `Signed-off-by` yet (left to the owner, as for
   the rest of the series).

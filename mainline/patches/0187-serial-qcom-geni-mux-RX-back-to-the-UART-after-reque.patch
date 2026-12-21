@@ -1,0 +1,88 @@
+From 65c54cf11797fdb32adcda66414357c829898d55 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 20 Dec 2026 00:07:37 +0000
+Subject: [PATCH] serial: qcom-geni: mux RX back to the UART after requesting
+ the wake IRQ
+
+Requesting a TLMM GPIO as an IRQ muxes the pin to the GPIO function
+(msm_gpio_irq_reqres() -> msm_pinmux_request_gpio()). The wake IRQ is the
+RX pin, and probe requests it after the driver core has already applied
+the "default" pin state (pinctrl_bind_pins()). pinctrl_select_state()
+skips a state it thinks is current, so the runtime resume in probe does
+not mux RX back to the QUP function.
+
+With hci_qca built in, the serdev BT child probes inside
+uart_add_one_port() and opens the port while probe still holds its
+runtime PM reference. The open serdev controller and serial port devices
+then keep the SE runtime active, including across qca_port_reopen() and
+the setup retries, so it never goes through sleep -> default. RX stays a
+GPIO and the WCN3950 answer to the first vendor command (0xfc00) never
+arrives: "command 0xfc00 tx timeout", "Reading QCA version information
+failed (-110)" on doha image p331c at boot, before any suspend (#331),
+after the RX wake IRQ was added to uart9.
+
+Right after requesting the wake IRQ, select the sleep state and then the
+default state again. The pinctrl_pm_select_default_state() call is the
+one that rewrites "default" to the hardware: after the sleep selection
+p->state is the sleep state, so pinctrl_select_state() doesn't take its
+"already current" shortcut and commits the default mux and config. Doing
+both here, rather than leaving the default selection to a later runtime
+resume, keeps the pins right for every port with a wake IRQ, including
+one that is already runtime active at probe and never resumes. A port
+without a sleep state gets two no-ops, as before. Both return values are
+checked; a failure undoes the wake IRQ and fails probe.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/tty/serial/qcom_geni_serial.c | 28 +++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/drivers/tty/serial/qcom_geni_serial.c b/drivers/tty/serial/qcom_geni_serial.c
+index 8ea43b294..86ad78fae 100644
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -19,6 +19,7 @@
+ #include <linux/irq_work.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/panic_notifier.h>
+ #include <linux/pm_opp.h>
+ #include <linux/platform_device.h>
+@@ -1994,6 +1995,33 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
+ 			device_init_wakeup(&pdev->dev, false);
+ 			goto error;
+ 		}
++
++		/*
++		 * Requesting a TLMM GPIO as an IRQ muxes the pin to its GPIO
++		 * function (msm_gpio_irq_reqres()). The wake IRQ is usually
++		 * the RX pin, which the driver core already set to the UART
++		 * function with the "default" state before probe. The pinctrl
++		 * core still thinks "default" is applied and skips selecting
++		 * it again, so neither the runtime resume below nor a serdev
++		 * client that opens the port before it ever runtime suspends
++		 * would mux RX back: RX would stay a GPIO and nothing is
++		 * received. Go through the sleep state and back to default
++		 * right here, so that the default selection is a real state
++		 * change and is written to the hardware, whether or not the
++		 * port runtime suspends later. Without a sleep state both
++		 * calls are no-ops, as before.
++		 */
++		ret = pinctrl_pm_select_sleep_state(&pdev->dev);
++		if (!ret)
++			ret = pinctrl_pm_select_default_state(&pdev->dev);
++		if (ret) {
++			dev_err(&pdev->dev,
++				"failed to restore pins after wake IRQ: %d\n",
++				ret);
++			dev_pm_clear_wake_irq(&pdev->dev);
++			device_init_wakeup(&pdev->dev, false);
++			goto error;
++		}
+ 	}
+ 
+ 	devm_pm_runtime_enable(port->se.dev);
+-- 
+2.53.0
+

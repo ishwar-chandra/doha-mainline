@@ -1,0 +1,351 @@
+From 10892c894846a8525e5637d3cc5d4d68d4a818d5 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 19 Dec 2026 15:08:32 +0000
+Subject: [PATCH 177/177] wifi: ath10k: wow: set WCN3990's action frame wakeups
+ as qcacld does
+
+doha_android #256: on a home network the WCN3990 firmware asserted
+in WoW ("wlan_ps_sta_health_monitor_timeout", image p1222a). Three of
+the four host wakes before the assert were WoW wake reason 38,
+WOW_REASON_ACTION_FRAME_RECV (fw-api wmi_unified.h), i.e. the AP's
+802.11 action frames; test-AP runs never showed that reason.
+
+The vendor driver tells the firmware at every system suspend which
+action frames may wake the host, for each connected STA vdev, and puts
+the firmware default back at resume:
+- qcacld-3.0 core/hdd/src/wlan_hdd_power.c:639-650, 689, 718
+  (hdd_enable/disable_host_offloads at suspend/resume);
+- components/pmo/core/src/wlan_pmo_static_config.c:388-430 (set) and
+  :438-455 (reset): operation 1 (set) with
+  SYSTEM_SUSPEND_ALLOWED_ACTION_FRAMES_BITMAP0 in word 0 of the
+  category map (spectrum mgmt, QoS, public, SA query, protected dual
+  public, WNM, WMM, FST, VHT may wake; RRM, block ack, HT, FT, TDLS
+  etc. are handled or dropped in firmware), words 1-7 zero; plus
+  per-category drop bitmaps: spectrum mgmt measurement and TPC request
+  (ANI_SUPPORT_11H is not defined) and public measurement pilot;
+- bitmaps: components/pmo/dispatcher/inc/
+  wlan_pmo_wow_public_struct.h:48-67, 99-108, 131-155.
+ath10k never sends the command, so the firmware runs a configuration
+the vendor driver never gives it. Send the same.
+
+Layout, from the downstream fw-api (drivers/staging/fw-api/fw):
+- WMI_WOW_SET_ACTION_WAKE_UP_CMDID is the 17th command of WMI_GRP_WOW
+  (wmi_unified.h:913-951), 0x13011, after ICMPV6_NA_FLT, UDP_SVC_OFLD
+  and HOSTWAKEUP_GPIO_PIN_PATTERN_CONFIG, which are added to the
+  enum to keep the numbering;
+- fixed param {vdev_id, operation, action_category_map[8]}
+  (wmi_unified.h:18866-18891), tag
+  WMITLV_TAG_STRUC_wmi_wow_set_action_wake_up_cmd_fixed_param = 537,
+  checked equal to ath10k's WMI_TLV_TAG_STRUCT_WOW_SET_ACTION_WAKE_UP_CMD
+  by compiling both enums;
+- followed by an ARRAY_UINT32 TLV action_bitmaps_per_category
+  (wmi_tlv_defs.h:2600-2603), a set bit = drop that action code.
+  qcacld always sends all 256 words
+  (qca-wifi-host-cmn wmi/src/wmi_unified_pmo_tlv.c:1087-1135), so do
+  the same (1 KiB).
+
+Only for WCN3990 STA vdevs that are up, the case qcacld covers; other
+hardware and vdev types are not touched. A failure only warns: WoW
+worked without this command before.
+
+Untested on hardware yet: hypothesis H1 of #256.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/wmi-ops.h | 20 +++++++
+ drivers/net/wireless/ath/ath10k/wmi-tlv.c | 45 +++++++++++++++
+ drivers/net/wireless/ath/ath10k/wmi-tlv.h | 16 ++++++
+ drivers/net/wireless/ath/ath10k/wmi.h     | 26 +++++++++
+ drivers/net/wireless/ath/ath10k/wow.c     | 68 ++++++++++++++++++++++-
+ 5 files changed, 174 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/wmi-ops.h b/drivers/net/wireless/ath/ath10k/wmi-ops.h
+index f3f6b5954..5b1cdde9e 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi-ops.h
++++ b/drivers/net/wireless/ath/ath10k/wmi-ops.h
+@@ -179,6 +179,8 @@ struct wmi_ops {
+ 						    enum wmi_wow_wakeup_event event,
+ 						    u32 enable);
+ 	struct sk_buff *(*gen_wow_host_wakeup_ind)(struct ath10k *ar);
++	struct sk_buff *(*gen_wow_set_action_wakeup)(struct ath10k *ar,
++						     const struct wmi_wow_action_wakeup_arg *arg);
+ 	struct sk_buff *(*gen_wow_add_pattern)(struct ath10k *ar, u32 vdev_id,
+ 					       u32 pattern_id,
+ 					       const u8 *pattern,
+@@ -1405,6 +1407,24 @@ ath10k_wmi_wow_add_wakeup_event(struct ath10k *ar, u32 vdev_id,
+ 	return ath10k_wmi_cmd_send(ar, skb, cmd_id);
+ }
+ 
++static inline int
++ath10k_wmi_wow_set_action_wakeup(struct ath10k *ar,
++				 const struct wmi_wow_action_wakeup_arg *arg)
++{
++	struct sk_buff *skb;
++	u32 cmd_id;
++
++	if (!ar->wmi.ops->gen_wow_set_action_wakeup)
++		return -EOPNOTSUPP;
++
++	skb = ar->wmi.ops->gen_wow_set_action_wakeup(ar, arg);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++
++	cmd_id = ar->wmi.cmd->wow_set_action_wake_up_cmdid;
++	return ath10k_wmi_cmd_send(ar, skb, cmd_id);
++}
++
+ static inline int
+ ath10k_wmi_wow_host_wakeup_ind(struct ath10k *ar)
+ {
+diff --git a/drivers/net/wireless/ath/ath10k/wmi-tlv.c b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+index 1a2957903..8da7c623a 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi-tlv.c
++++ b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+@@ -3766,6 +3766,49 @@ ath10k_wmi_tlv_op_gen_wow_add_wakeup_event(struct ath10k *ar,
+ 	return skb;
+ }
+ 
++static struct sk_buff *
++ath10k_wmi_tlv_op_gen_wow_set_action_wakeup(struct ath10k *ar,
++					    const struct wmi_wow_action_wakeup_arg *arg)
++{
++	struct wmi_tlv_wow_set_action_wake_up_cmd *cmd;
++	struct wmi_tlv *tlv;
++	struct sk_buff *skb;
++	__le32 *subcat;
++	size_t len;
++	void *ptr;
++	int i;
++
++	/* As qcacld-3.0 does, always send the per-category array in full. */
++	len = sizeof(*tlv) + sizeof(*cmd) +
++	      sizeof(*tlv) + WMI_WOW_ACTION_CATEGORIES * sizeof(*subcat);
++	skb = ath10k_wmi_alloc_skb(ar, len);
++	if (!skb)
++		return ERR_PTR(-ENOMEM);
++
++	ptr = (void *)skb->data;
++	tlv = ptr;
++	tlv->tag = __cpu_to_le16(WMI_TLV_TAG_STRUCT_WOW_SET_ACTION_WAKE_UP_CMD);
++	tlv->len = __cpu_to_le16(sizeof(*cmd));
++	cmd = (void *)tlv->value;
++	cmd->vdev_id = __cpu_to_le32(arg->vdev_id);
++	cmd->operation = __cpu_to_le32(arg->op);
++	for (i = 0; i < WMI_WOW_ACTION_CATEGORY_WORDS; i++)
++		cmd->action_category_map[i] = __cpu_to_le32(arg->category_map[i]);
++
++	ptr += sizeof(*tlv) + sizeof(*cmd);
++	tlv = ptr;
++	tlv->tag = __cpu_to_le16(WMI_TLV_TAG_ARRAY_UINT32);
++	tlv->len = __cpu_to_le16(WMI_WOW_ACTION_CATEGORIES * sizeof(*subcat));
++	subcat = (void *)tlv->value;
++	for (i = 0; i < arg->n_subcat_drop && i < WMI_WOW_ACTION_CATEGORIES; i++)
++		subcat[i] = __cpu_to_le32(arg->subcat_drop[i]);
++
++	ath10k_dbg(ar, ATH10K_DBG_WMI,
++		   "wmi tlv wow set action wakeup vdev_id %u op %u map0 0x%08x\n",
++		   arg->vdev_id, arg->op, arg->category_map[0]);
++	return skb;
++}
++
+ static struct sk_buff *
+ ath10k_wmi_tlv_gen_wow_host_wakeup_ind(struct ath10k *ar)
+ {
+@@ -4325,6 +4368,7 @@ static struct wmi_cmd_map wmi_tlv_cmd_map = {
+ 	.wow_enable_cmdid = WMI_TLV_WOW_ENABLE_CMDID,
+ 	.wow_hostwakeup_from_sleep_cmdid =
+ 				WMI_TLV_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID,
++	.wow_set_action_wake_up_cmdid = WMI_TLV_WOW_SET_ACTION_WAKE_UP_CMDID,
+ 	.rtt_measreq_cmdid = WMI_TLV_RTT_MEASREQ_CMDID,
+ 	.rtt_tsf_cmdid = WMI_TLV_RTT_TSF_CMDID,
+ 	.vdev_spectral_scan_configure_cmdid = WMI_TLV_SPECTRAL_SCAN_CONF_CMDID,
+@@ -4657,6 +4701,7 @@ static const struct wmi_ops wmi_tlv_ops = {
+ 	.gen_wow_enable = ath10k_wmi_tlv_op_gen_wow_enable,
+ 	.gen_wow_add_wakeup_event = ath10k_wmi_tlv_op_gen_wow_add_wakeup_event,
+ 	.gen_wow_host_wakeup_ind = ath10k_wmi_tlv_gen_wow_host_wakeup_ind,
++	.gen_wow_set_action_wakeup = ath10k_wmi_tlv_op_gen_wow_set_action_wakeup,
+ 	.gen_wow_add_pattern = ath10k_wmi_tlv_op_gen_wow_add_pattern,
+ 	.gen_wow_del_pattern = ath10k_wmi_tlv_op_gen_wow_del_pattern,
+ 	.gen_wow_config_pno = ath10k_wmi_tlv_op_gen_config_pno,
+diff --git a/drivers/net/wireless/ath/ath10k/wmi-tlv.h b/drivers/net/wireless/ath/ath10k/wmi-tlv.h
+index eccee2d7e..e7a357d87 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi-tlv.h
++++ b/drivers/net/wireless/ath/ath10k/wmi-tlv.h
+@@ -189,6 +189,10 @@ enum wmi_tlv_cmd_id {
+ 	WMI_TLV_EXTWOW_ENABLE_CMDID,
+ 	WMI_TLV_EXTWOW_SET_APP_TYPE1_PARAMS_CMDID,
+ 	WMI_TLV_EXTWOW_SET_APP_TYPE2_PARAMS_CMDID,
++	WMI_TLV_WOW_ENABLE_ICMPV6_NA_FLT_CMDID,
++	WMI_TLV_WOW_UDP_SVC_OFLD_CMDID,
++	WMI_TLV_WOW_HOSTWAKEUP_GPIO_PIN_PATTERN_CONFIG_CMDID,
++	WMI_TLV_WOW_SET_ACTION_WAKE_UP_CMDID,
+ 	WMI_TLV_RTT_MEASREQ_CMDID = WMI_TLV_CMD(WMI_TLV_GRP_RTT),
+ 	WMI_TLV_RTT_TSF_CMDID,
+ 	WMI_TLV_SPECTRAL_SCAN_CONF_CMDID = WMI_TLV_CMD(WMI_TLV_GRP_SPECTRAL),
+@@ -2250,6 +2254,18 @@ struct wmi_tlv_wow_enable_cmd {
+  */
+ #define WMI_TLV_WOW_FLAG_SYSTEM_SUSPEND_WOW	BIT(5)
+ 
++/* WMI_WOW_SET_ACTION_WAKE_UP_CMD_fixed_param in the fw-api's
++ * wmi_unified.h. It is followed by a WMI_TLV_TAG_ARRAY_UINT32 of
++ * WMI_WOW_ACTION_CATEGORIES words, one per action category: a set bit
++ * makes the firmware drop that action code in WoW instead of waking the
++ * host.
++ */
++struct wmi_tlv_wow_set_action_wake_up_cmd {
++	__le32 vdev_id;
++	__le32 operation;
++	__le32 action_category_map[WMI_WOW_ACTION_CATEGORY_WORDS];
++} __packed;
++
+ struct wmi_tlv_wow_host_wakeup_ind {
+ 	__le32 reserved;
+ } __packed;
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.h b/drivers/net/wireless/ath/ath10k/wmi.h
+index 7f50a1de6..1502f52e5 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.h
++++ b/drivers/net/wireless/ath/ath10k/wmi.h
+@@ -944,6 +944,7 @@ struct wmi_cmd_map {
+ 	u32 wow_enable_disable_wake_event_cmdid;
+ 	u32 wow_enable_cmdid;
+ 	u32 wow_hostwakeup_from_sleep_cmdid;
++	u32 wow_set_action_wake_up_cmdid;
+ 	u32 rtt_measreq_cmdid;
+ 	u32 rtt_tsf_cmdid;
+ 	u32 vdev_spectral_scan_configure_cmdid;
+@@ -6967,6 +6968,31 @@ struct wmi_pdev_bss_chan_info_event {
+ } __packed;
+ 
+ /* WOW structures */
++/* Which received action frames wake the host from WoW
++ * (WMI_WOW_SET_ACTION_WAKE_UP_CMDID, WMI-TLV only).
++ */
++#define WMI_WOW_ACTION_CATEGORIES	256
++#define WMI_WOW_ACTION_CATEGORY_WORDS	(WMI_WOW_ACTION_CATEGORIES / 32)
++
++enum wmi_wow_action_wakeup_op {
++	WMI_WOW_ACTION_WAKEUP_RESET = 0,	/* back to the firmware default */
++	WMI_WOW_ACTION_WAKEUP_SET,
++	WMI_WOW_ACTION_WAKEUP_ADD_SET,
++	WMI_WOW_ACTION_WAKEUP_DELETE_SET,
++};
++
++struct wmi_wow_action_wakeup_arg {
++	u32 vdev_id;
++	enum wmi_wow_action_wakeup_op op;
++	/* bit n of word n / 32 set: category n may wake the host */
++	u32 category_map[WMI_WOW_ACTION_CATEGORY_WORDS];
++	/* per category, indexed by category: action codes to drop anyway;
++	 * categories past n_subcat_drop drop none
++	 */
++	const u32 *subcat_drop;
++	u32 n_subcat_drop;
++};
++
+ enum wmi_wow_wakeup_event {
+ 	WOW_BMISS_EVENT = 0,
+ 	WOW_BETTER_AP_EVENT,
+diff --git a/drivers/net/wireless/ath/ath10k/wow.c b/drivers/net/wireless/ath/ath10k/wow.c
+index c2689e2d3..7211a87e2 100644
+--- a/drivers/net/wireless/ath/ath10k/wow.c
++++ b/drivers/net/wireless/ath/ath10k/wow.c
+@@ -22,6 +22,61 @@ static const struct wiphy_wowlan_support ath10k_wowlan_support = {
+ 	.max_pkt_offset = WOW_MAX_PKT_OFFSET,
+ };
+ 
++/* WCN3990: which action frames may wake the host from WoW. qcacld-3.0
++ * sends this for every connected STA at each system suspend (and resets
++ * it at resume); without it the firmware keeps its own default, a path
++ * the vendor driver never uses. Same bitmaps as qcacld's
++ * SYSTEM_SUSPEND_ALLOWED_ACTION_FRAMES_BITMAP0 (RRM, block ack, HT, FT,
++ * TDLS, ... are dropped in firmware), DROP_SPEC_MGMT_ACTION_FRAME_BITMAP
++ * and DROP_PUBLIC_ACTION_FRAME_BITMAP.
++ */
++static const u32 ath10k_wow_action_subcat_drop[] = {
++	[WLAN_CATEGORY_SPECTRUM_MGMT] = BIT(WLAN_ACTION_SPCT_MSR_REQ) |
++					BIT(WLAN_ACTION_SPCT_TPC_REQ),
++	[WLAN_CATEGORY_PUBLIC] = BIT(WLAN_PUB_ACTION_MSMT_PILOT),
++};
++
++static bool ath10k_vif_wow_uses_action_wakeup(struct ath10k_vif *arvif)
++{
++	return arvif->ar->hw_rev == ATH10K_HW_WCN3990 &&
++	       arvif->vdev_type == WMI_VDEV_TYPE_STA && arvif->is_up;
++}
++
++static void ath10k_vif_wow_set_action_wakeup(struct ath10k_vif *arvif,
++					     bool enable)
++{
++	struct ath10k *ar = arvif->ar;
++	struct wmi_wow_action_wakeup_arg arg = {
++		.vdev_id = arvif->vdev_id,
++		.op = WMI_WOW_ACTION_WAKEUP_RESET,
++	};
++	int ret;
++
++	if (!ath10k_vif_wow_uses_action_wakeup(arvif))
++		return;
++
++	if (enable) {
++		arg.op = WMI_WOW_ACTION_WAKEUP_SET;
++		arg.category_map[0] = BIT(WLAN_CATEGORY_SPECTRUM_MGMT) |
++				      BIT(WLAN_CATEGORY_QOS) |
++				      BIT(WLAN_CATEGORY_PUBLIC) |
++				      BIT(WLAN_CATEGORY_SA_QUERY) |
++				      BIT(WLAN_CATEGORY_PROTECTED_DUAL_OF_ACTION) |
++				      BIT(WLAN_CATEGORY_WNM) |
++				      BIT(WLAN_CATEGORY_WMM) |
++				      BIT(WLAN_CATEGORY_FST) |
++				      BIT(WLAN_CATEGORY_VHT);
++		arg.subcat_drop = ath10k_wow_action_subcat_drop;
++		arg.n_subcat_drop = ARRAY_SIZE(ath10k_wow_action_subcat_drop);
++	}
++
++	/* Not fatal: without it WoW still works, as before this was sent. */
++	ret = ath10k_wmi_wow_set_action_wakeup(ar, &arg);
++	if (ret)
++		ath10k_warn(ar, "failed to %s wow action frame wakeups on vdev %i: %d\n",
++			    enable ? "set" : "reset", arvif->vdev_id, ret);
++}
++
+ static int ath10k_wow_vif_cleanup(struct ath10k_vif *arvif)
+ {
+ 	struct ath10k *ar = arvif->ar;
+@@ -45,6 +100,8 @@ static int ath10k_wow_vif_cleanup(struct ath10k_vif *arvif)
+ 		}
+ 	}
+ 
++	ath10k_vif_wow_set_action_wakeup(arvif, false);
++
+ 	return 0;
+ }
+ 
+@@ -380,6 +437,8 @@ static int ath10k_vif_wow_set_wakeups(struct ath10k_vif *arvif,
+ 		}
+ 	}
+ 
++	ath10k_vif_wow_set_action_wakeup(arvif, true);
++
+ 	return 0;
+ }
+ 
+@@ -588,8 +647,15 @@ int ath10k_wow_op_resume(struct ieee80211_hw *hw)
+ 	}
+ 
+ 	ret = ath10k_wow_wakeup(ar);
+-	if (ret)
++	if (ret) {
+ 		ath10k_warn(ar, "failed to wakeup from wow: %d\n", ret);
++	} else {
++		struct ath10k_vif *arvif;
++
++		/* As qcacld-3.0 does at resume: firmware default again. */
++		list_for_each_entry(arvif, &ar->arvifs, list)
++			ath10k_vif_wow_set_action_wakeup(arvif, false);
++	}
+ 
+ 	ret = ath10k_wow_nlo_cleanup(ar);
+ 	if (ret)
+-- 
+2.53.0
+

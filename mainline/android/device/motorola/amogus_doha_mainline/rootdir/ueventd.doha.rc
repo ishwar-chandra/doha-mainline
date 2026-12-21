@@ -28,3 +28,7 @@
 /dev/video1               0660   media      media
 /dev/media*               0660   cameraserver  camera
 /dev/v4l-subdev*          0660   cameraserver  camera
+
+# Rear flash LED (#253): the camera HAL (cameraserver) writes the torch
+# brightness of the PMI632 flash module.
+/sys/class/leds/white:flash  brightness  0660  cameraserver  cameraserver

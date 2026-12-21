@@ -50,6 +50,7 @@ genfscon sysfs /devices/platform/soc@0/1c40000.spmi/spmi-0/0-02/1c40000.spmi:pmi
 genfscon sysfs /devices/platform/soc@0/1c40000.spmi/spmi-0/0-02/1c40000.spmi:pmic@2:typec@1500/power_supply/tcpm-source-psy-1c40000.spmi:pmic@2:typec@1500/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /devices/platform/soc@0/1c40000.spmi/spmi-0/0-02/1c40000.spmi:pmic@2:typec@1500/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /devices/platform/soc@0/4411000.thermal-sensor/wakeup u:object_r:sysfs_wakeup:s0
+genfscon sysfs /devices/platform/soc@0/4cc0000.geniqup/4c90000.serial/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /devices/platform/soc@0/4ef8800.usb/4e00000.usb/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /devices/platform/soc@0/5840000.ipa/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /devices/platform/soc@0/6080000.remoteproc/wakeup u:object_r:sysfs_wakeup:s0
@@ -62,3 +63,8 @@ genfscon sysfs /devices/platform/soc@0/c800000.wifi/wakeup u:object_r:sysfs_wake
 genfscon sysfs /devices/platform/soc@0/5c00020.camss u:object_r:sysfs_camera:s0
 genfscon sysfs /devices/platform/soc@0/5c0c000.cci u:object_r:sysfs_camera:s0
 genfscon sysfs /module/motorola_doha_camera u:object_r:sysfs_doha_camera:s0
+
+# Rear flash LED (#253): the camera HAL writes its torch brightness. The
+# LED is the PMI632 flash module (SPMI SID 3, DT node led-controller@d300);
+# the platform already labels /class/leds.
+genfscon sysfs /devices/platform/soc@0/1c40000.spmi/spmi-0/0-03/1c40000.spmi:pmic@3:led-controller@d300/leds u:object_r:sysfs_leds:s0

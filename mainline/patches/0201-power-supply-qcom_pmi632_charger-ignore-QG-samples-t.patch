@@ -1,0 +1,118 @@
+From 740fea04229b0c11795b039063d123615a09238b Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 11:16:56 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: ignore QG samples that
+ are not ready
+
+At probe QG's S2 average registers read 0x8000 until the first FIFO
+period is done. The coulomb counter took that as 6.38 V / -5.0 A, the
+load-corrected VBAT came out at 4 %, and the start check rejected the
+correct PON OCV (97 %), so a full battery showed 5 % (p302s).
+
+Raw 0x8000 and impossible values (|I| > 4 A, avg V outside 2.5-4.6 V)
+are now 'not ready': no count start and no PON-vs-VBAT check until a
+valid S2 sample exists; a running count skips that poll. The level is
+clamped to 0..100 in every conversion.
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 55 ++++++++++++++++++++--
+ 1 file changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 043c7767f..545ec3509 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -1129,6 +1129,41 @@ static int pmi632_qg_ua(struct pmi632_chg *chg, int raw)
+ 	return div_s64(chg->qg_na_per_lsb * raw, 1000);
+ }
+ 
++/*
++ * A register that QG has not filled yet reads 0x8000 (seen at probe, 2.4 s
++ * after boot: avg V 6.38 V, avg I -5.0 A, #302 p302s). That, and values no
++ * 4 Ah phone battery can show, are -EAGAIN (not ready), never a reading.
++ */
++#define QG_RAW_INVALID		(-32768)
++#define QG_V_MIN_UV		2500000
++#define QG_V_MAX_UV		4600000
++#define QG_I_MAX_UA		4000000
++
++static int pmi632_qg_i_ok(struct pmi632_chg *chg, int raw, int *val)
++{
++	int ua;
++
++	if (raw == QG_RAW_INVALID)
++		return -EAGAIN;
++	ua = pmi632_qg_ua(chg, raw);
++	if (abs(ua) > QG_I_MAX_UA)
++		return -EAGAIN;
++	*val = -ua;
++	return 0;
++}
++
++/* The S2 average voltage is valid too: the count starts only then */
++static bool pmi632_qg_s2_v_ok(struct pmi632_chg *chg)
++{
++	int raw, uv;
++
++	if (pmi632_qg_read16(chg, QG_S2_NORMAL_AVG_V, false, &raw) ||
++	    raw == (QG_RAW_INVALID & 0xffff))
++		return false;
++	uv = pmi632_qg_uv(raw);
++	return uv >= QG_V_MIN_UV && uv <= QG_V_MAX_UV;
++}
++
+ /*
+  * Currents: -ENODATA once QG stops sampling (QG_OK clear or frozen
+  * samples). The power-on OCV is a stored value, so it stays readable.
+@@ -1153,12 +1188,12 @@ static int pmi632_qg_get(struct pmi632_chg *chg, enum power_supply_property psp,
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+ 		ret = pmi632_qg_read16(chg, QG_LAST_ADC_I, true, &raw);
+ 		if (!ret)
+-			*val = -pmi632_qg_ua(chg, raw);
++			ret = pmi632_qg_i_ok(chg, raw, val);
+ 		return ret;
+ 	case POWER_SUPPLY_PROP_CURRENT_AVG:
+ 		ret = pmi632_qg_read16(chg, QG_S2_NORMAL_AVG_I, true, &raw);
+ 		if (!ret)
+-			*val = -pmi632_qg_ua(chg, raw);
++			ret = pmi632_qg_i_ok(chg, raw, val);
+ 		return ret;
+ 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+ 		/* Taken at the last cold power-on, so it is static per boot */
+@@ -1229,12 +1264,13 @@ static int pmi632_capacity(int uv)
+ 
+ static int pmi632_cc_pct(struct pmi632_chg *chg)
+ {
+-	return DIV_ROUND_CLOSEST_ULL(chg->cc_nah * 100, BAT_DESIGN_NAH);
++	return clamp_t(int, DIV_ROUND_CLOSEST_ULL(max_t(s64, chg->cc_nah, 0) * 100,
++				      BAT_DESIGN_NAH), 0, 100);
+ }
+ 
+ static s64 pmi632_cc_nah(int pct)
+ {
+-	return div_s64(BAT_DESIGN_NAH * pct, 100);
++	return div_s64(BAT_DESIGN_NAH * clamp(pct, 0, 100), 100);
+ }
+ 
+ static bool pmi632_uv_plausible(int uv)
+@@ -1292,7 +1328,18 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 	if (!ret)
+ 		ret = pmi632_qg_get(chg, POWER_SUPPLY_PROP_CURRENT_NOW, &last_ua);
+ 
++	if (!ret && !pmi632_qg_s2_v_ok(chg))
++		ret = -EAGAIN;
++
+ 	mutex_lock(&chg->lock);
++	if (ret == -EAGAIN) {
++		/*
++		 * S2 not ready (0x8000 or impossible values): no start, no
++		 * PON-vs-VBAT check, and a running count just skips this poll.
++		 * The level stays the VBAT estimate until a valid sample.
++		 */
++		goto out;
++	}
+ 	if (ret) {
+ 		if (chg->cc_valid)
+ 			dev_warn(chg->dev, "coulomb counter stops (%d): level from VBAT\n",
+-- 
+2.53.0
+

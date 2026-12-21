@@ -1,0 +1,39 @@
+bluetooth: return from initialize() after reporting an error (doha_android#334)
+
+BluetoothHci::initialize() reports two errors to the stack and then does
+not return: with Status::ALREADY_INITIALIZED, and with
+Status::UNABLE_TO_OPEN_INTERFACE when neither the Linux HCI user channel
+nor the /dev/hvc5 fallback can be opened. In the second case it goes on
+with mFd = -1, builds an H4Protocol on it and calls
+WatchFdForNonBlockingReads(-1), where FD_SET(-1) trips FORTIFY and the
+HAL aborts (async_fd_watcher.cc). It also calls initializationComplete()
+a second time, with SUCCESS, after the error.
+
+On doha with a mainline kernel this happens whenever the controller is
+not in the mgmt index list when Bluetooth is turned on (for example after
+a failed controller setup): instead of Bluetooth failing to turn on, the
+HAL process crashes. In the first case the HAL closes the old session and
+then re-initializes over it, again reporting a result twice.
+
+Return after reporting either error, so that the stack sees exactly one
+result and the HAL stays in a usable state for the next attempt.
+
+diff --git a/bluetooth/aidl/default/BluetoothHci.cpp b/bluetooth/aidl/default/BluetoothHci.cpp
+--- a/bluetooth/aidl/default/BluetoothHci.cpp
++++ b/bluetooth/aidl/default/BluetoothHci.cpp
+@@ -156,6 +156,7 @@
+         ALOGE("initialize: Unexpected State %d", static_cast<int>(old_state));
+         close();
+         cb->initializationComplete(Status::ALREADY_INITIALIZED);
++        return;
+     }
+ 
+     mCb = cb;
+@@ -169,6 +170,7 @@
+         if (mFd < 0) {
+             mState = HalState::READY;
+             cb->initializationComplete(Status::UNABLE_TO_OPEN_INTERFACE);
++            return;
+         }
+     }
+ 

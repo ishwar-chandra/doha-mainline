@@ -9,3 +9,16 @@ sh_binary {
     vendor: true,
     src: "doha-camera.sh",
 }
+
+// The features file the framework reads (#253). A module and not
+// PRODUCT_COPY_FILES: Soong compiles every <unavailable-feature> of the
+// PRODUCT_COPY_FILES xmls in */etc/permissions into RoSystemFeatures
+// (build/soong/systemfeatures), and a compile-time unavailable feature can't
+// be added back at run time. This file's android.hardware.camera would then
+// stay off even with rear=1 and features-1.xml bind-mounted over it.
+prebuilt_etc {
+    name: "doha-camera-features.xml",
+    vendor: true,
+    src: "doha-camera-features.xml",
+    sub_dir: "permissions",
+}

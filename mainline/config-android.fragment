@@ -178,6 +178,11 @@ CONFIG_HARDENED_USERCOPY=y
 CONFIG_IFB=y
 CONFIG_NO_HZ=y
 CONFIG_PM_WAKELOCKS=y
+# Not in android-base: /sys/power/pm_wakeup_irq and pm_debug_messages
+# ("Triggering wakeup from IRQ n"). Mainline has no wakeup_reasons
+# (Android common kernel only), so nothing else says what woke the phone
+# from s2idle (#256, docs/mainline/SLEEP.md). Off until written to.
+CONFIG_PM_DEBUG=y
 CONFIG_PSI=y
 CONFIG_STATIC_USERMODEHELPER=y
 # GKI pairs it with an empty path: helpers are then turned off cleanly

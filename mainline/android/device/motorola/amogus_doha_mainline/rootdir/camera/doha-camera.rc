@@ -10,6 +10,13 @@
 # provider that stops in its first minute does so only at three boots in a row.
 on post-fs-data
     mkdir /data/vendor/doha_camera 0700 root root
+    # The features the camera service and SystemUI see (#253): with
+    # persist.vendor.doha.camera.rear=1 the rear camera and its flash are
+    # declared, else the front camera only (#239). init.rc runs load_persist_props
+    # earlier in this same action (this file is parsed after it), and
+    # zygote-start is a later event, so system_server reads the file after this
+    # mount. features-0.xml is the file in permissions/ itself.
+    mount none /vendor/etc/doha-camera/features-${persist.vendor.doha.camera.rear:-0}.xml /vendor/etc/permissions/doha-camera-features.xml bind
 
 on property:sys.boot_completed=1 && property:persist.vendor.doha.camera=1
     start vendor.doha_camera

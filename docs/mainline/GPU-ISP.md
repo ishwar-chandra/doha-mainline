@@ -396,7 +396,7 @@ observed); analysis and fixes on the desk, no phone.
 | Mode | Preview fps / provider CPU | 1080p recording fps / CPU |
 |---|---|---|
 | CPU, no colour matrix | 29.98 / 185-191 % | 29.85 |
-| CPU, colour matrix (0027) | 26.6 / 227-233 % | 20.9 |
+| CPU, colour matrix (0027) | 26.6 / 227-233 % | 20.9 (21.3 in the later p239a run, see section on the colour matrix) |
 | GPU (0028-0031), matrix in the shader | 24.8 / 76-111 % | 19.1 / 126-128 % |
 
 `Benchmark`: the GPU path's `process()` took 42.7-43.2 ms per frame (first
@@ -506,3 +506,90 @@ provider CPU about 25 percentage points lower than p1221w (preview about
 If `GPU wait` stays too high, the next step is the shader: contrast and
 gamma as one lookup texture instead of 6 `pow()` per pixel, and `mediump`
 for the colour maths (Adreno runs fp16 at twice the rate).
+
+## 12. Faster shader, image p1222c (2026-12-19, desk only)
+
+p1221y (section 11): recording 27.3 fps, per frame input 0.03, draw 1.8,
+stats 8.4, GPU wait 24.1, output sync 1.9, total 36.3 ms. 0033 changes
+three things, all switchable back:
+
+- **Contrast and gamma from a lookup texture.** Both depend on one channel
+  value, so the six `pow()` per pixel (three contrast, three gamma) became
+  three fetches from a 4096 x 1 L8 texture (GL_LINEAR, texture unit 6),
+  rebuilt when gamma or contrastExp change.
+- **mediump colour maths** (`CP` in `bayer_1x_packed.frag`): raw samples,
+  black level, lens shading, white balance, colour matrix. Byte positions
+  and texture coordinates stay highp (fp16 can't address 14400 bytes).
+- **Statistics over the middle half** (each direction, a quarter of the
+  pixels) instead of the whole picture. The statistics were not on the
+  GPU's critical path in the sense of waiting for it (they run between
+  `glFlush` and `glFinish`), but on a stats frame the CPU needs about
+  33 ms, which is the whole frame budget. A separate stats thread was not
+  done: the input buffer goes back to the camera when `process()` returns,
+  so the thread would need its own buffer hold in the pipeline handler.
+  Side effect: AE and AWB see the centre only (the bench shows the AWB gains
+  moving by up to 1 %).
+
+**Switch:** `setprop persist.vendor.doha.camera.gpu_isp_fast 0` (as root,
+then restart the provider) gives the old shader and the full window;
+unset or 1 is the fast one. The HAL turns it into `LIBCAMERA_GPU_FAST=0`;
+the stage log line says `(fast shader)` or `(old shader)`. sepolicy: same
+label as `gpu_isp`.
+
+**Expected precision loss.** Output is 8 bit.
+- Table: entries rounded to 8 bits (0.5 level), plus the linear
+  interpolation between entries, about 1 level at the very darkest codes
+  (gamma < 1 is steepest there), under 0.1 above.
+- fp16: 11-bit mantissa, 2^-11 relative per operation, about 5-6
+  operations before the table: 0.1-0.15 level each at full scale, so
+  typically under 0.5, worst about 1.
+- Together at most about 2 levels of 255, typically 0 or 1.
+- Observed on the PC (llvmpipe computes in fp32, so this covers the table
+  and the stats window, not fp16; old vs fast shader, same frames and
+  same code, 9 frames, NV12, last frame; AWB gains differ a little because
+  of the smaller window, which is included): 1080p bright Y mean -0.11,
+  mean abs 0.13, p99 1, max 2; UV max 1. Binned bright Y -0.27 / 0.28 /
+  1 / 2. Dim: Y mean abs 0.04-0.17, max 1. No pixel differs by more than 2.
+  Whether the A610's fp16 adds more is for the phone (colour check below).
+
+**Phone test plan** (same as p1221y): stage log at 1080p recording and
+preview (`GPU wait`, `stats`, total), fps, provider CPU; run both settings
+(fast, then `gpu_isp_fast 0`) on the same scene; compare a still of the
+same scene (fast vs old vs CPU path): expect mean abs difference below 1
+level and nothing above 3. Check no stripes or banding in smooth gradients
+(sky, wall): the fp16 and table errors would show there first. If
+`GPU wait` stays above 25 ms, the shader isn't the limit: next is
+SurfaceFlinger's GPU composition (device composition) and the GPU clock.
+
+
+## 13. Phone results of p1222e (2026-12-20, #317)
+
+Logs `~/doha/mainline/logs/p1222e/phone/`. 1080p recording and preview both
+29.98 fps with the fast shader. Stage log (recording, ms): draw 1.3-1.8,
+stats 4.4-4.7, GPU wait 15.5-16.7, total 24-25 (p1221y: 1.8 / 8.4 / 24.1 /
+36.3; `gpu_isp_fast 0`: 1.4 / 6.8 / 19.3 / 29.8). Provider CPU 50-58 % in
+recording (one first run showed ~100 % with the same stage times; the
+CPU path is 190 %). Stills: per-pixel differences between any two captures
+are ~5.5 (sensor noise, AE); after 16x16 box averaging fast vs old 0.64
+(max 4), fast vs CPU 1.28 (max 8), fast vs fast 1.49 (max 4). Smooth-patch
+row profile: max 9-row step 0.60 levels fast, 0.60 old, 0.68 CPU: no
+banding. No camera denials. Fast stays the default.
+
+## 14. Colour matrix (#239, image p239a, 2026-12-20)
+
+The GPU shader applies the IPA's combined matrix, but `s5k2x5.yaml` had no
+`Ccm` entry, so the matrix was the identity. Patch 0035 (the borrowed IMX708
+4640 K matrix, from branch `camera-ccm-239`, formerly 0027) adds it. On the CPU
+path it costs 1080p its 30 fps (21.3 fps measured; the NEON variant of
+`camera-ccm-239` still gave 24.7), so patch 0036 lets the HAL choose:
+`persist.vendor.doha.camera.ccm` 1 or 0, unset = on with the GPU ISP, off
+with the CPU ISP. Off means `LIBCAMERA_IPA_CONFIG_PATH=/vendor/etc/libcamera/ipa-nocolour`
+(a `s5k2x5.yaml` without `Ccm`). Restart the provider after changing it.
+
+Phone, logs `~/doha/mainline/logs/p239a/phone/` (`mode.sh`, `stills.sh`,
+`stats.sh`, `stats.txt`): 1080p recording 29.98 fps with the matrix on the GPU
+(provider 52-59 %, GPU stage log total 25 ms), 29.98 without (54-58 %), CPU
+path off 29.78 (192-199 %), CPU path forced on 21.3 (199-207 %). Stills of
+one scene (a near-grey wall): mean chroma 3.36-3.38 with the matrix vs
+1.94-2.00 without (+70 %, as the PC bench), CPU path 1.90; mean RGB 123.2 /
+126.9 / 128.4 with vs 125.0 / 127.1 / 128.2 without. No SELinux denials.

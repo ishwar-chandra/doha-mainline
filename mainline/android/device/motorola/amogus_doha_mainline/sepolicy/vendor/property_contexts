@@ -22,5 +22,8 @@ vendor.mesa.    u:object_r:vendor_graphics_prop:s0
 vendor.display.vds_allow_hwc    u:object_r:vendor_graphics_prop:s0 exact bool
 persist.vendor.doha.camera    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
 persist.vendor.doha.camera.gpu_isp    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
+persist.vendor.doha.camera.gpu_isp_fast    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
+persist.vendor.doha.camera.rear    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
+persist.vendor.doha.camera.ccm    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
 vendor.doha.camera.hal_restarted    u:object_r:vendor_doha_camera_prop:s0 exact string
 vendor.doha.camera.state    u:object_r:vendor_doha_camera_prop:s0 exact string

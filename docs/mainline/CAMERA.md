@@ -4,7 +4,8 @@
 > since #239: section 3.5 has what exists and corrects section 3, section
 > 3.6 is how to try it on the phone, section 3.7 has the first run (the
 > front camera gives good RAW frames at 30 fps), and section 3.8 the fixes
-> after a review. Section 6.1 is the Android side: the camera HAL.
+> after a review. Section 6.1 is the Android side: the camera HAL. The rear
+> main camera (#347) is in the last section, "C4".
 
 # Mainline camera and video (M12): what it would take (#221)
 
@@ -904,3 +905,511 @@ flash and the shared PHY mux are small items that are easy to forget.
 - Venus firmware version on the device vs mainline `min_fw`.
 - Web evidence is secondary (blogs, search snippets); the FOSDEM PDF could
   not be fetched.
+
+## Flash LED (#253), first phone test 2026-12-20
+
+Kernel branch `flash-253b` (off `bt-331`; patches 0190-0192, from the older
+`flash-253`). Test image `p253b-adbkey` (p1222f's boot.img with this kernel,
+`LEDS_CLASS_FLASH=y`, `LEDS_QCOM_FLASH=y`), logs `~/doha/mainline/logs/p253b/`.
+
+- The PMI632 flash module reports subtype **0x5**, which `leds-qcom-flash`
+  refused ("not yet supported"). Patch 0191 maps it to the PMI8998 register
+  layout with two channels (what the downstream PMI632 driver does). With
+  it the probe succeeds and `/sys/class/leds/white:flash` appears.
+- Torch at `brightness=1` (the lowest level): module enable 0x80 and channel
+  enable 0x03 are set, but ITARGET (0xd343) stays 0, i.e. no current. Mean
+  luma of the rear camera preview (Aperture screencap) off/on/off: 95.52 /
+  95.56 / 95.53, no change. The test is **inconclusive**: level 1 of 255 of
+  500 mA is below one current step. Next: a few levels higher (needs the
+  owner's OK, the test plan said lowest only), watching ITARGET.
+- A test image with another kernel needs the camera modules of that build:
+  `doha-camera` refuses modules with another build ID. For a `fastboot boot`
+  test, push `$KOUT/doha-camera-modules` to `/data/local/tmp`, `chcon -R
+  u:object_r:vendor_camera_module_file:s0`, bind-mount it over
+  `/vendor/lib/modules/doha-camera`, and `start vendor.doha_camera`.
+- Capture without the owner: Aperture (`am start -a
+  android.media.action.STILL_IMAGE_CAMERA`), `screencap`, mean luma of the
+  preview area (ImageMagick, `-alpha off`).
+
+Second phone test 2026-12-20 (`~/doha/mainline/logs/p253c/`, torch levels
+13/26/64 of 255): ITARGET (0xd343/0xd344) = 0x01/0x04/0x0b, module enable
+0xd346 = 0x80, channel enable 0xd34c = 0x03; so level 1 was below one
+current step. Preview luma off/on/off only moves +0.1/+0.23/+0.55 (scene
+mean ~68.6), no clear light yet at 25% of max. Read the registers from
+`/sys/kernel/debug/regmap/0-03/registers` (mount debugfs first). Comment
+#253 issuecomment-11913.
+
+Third phone test 2026-12-20 (`~/doha/mainline/logs/p253d/`, run p253d,
+#253 comment 11949): the owner watched the torch light **white** at
+brightness 26 and 64 (of 255), 3 s each, `flash_fault` 0. The
+camera-luma test above was too insensitive to see it. **Torch is
+verified by eye.**
+
+Not verified:
+- **Strobe/flash mode is untested.** Don't rely on it until checked.
+- The thermal thresholds (0x56-0x58), TORCH_CLAMP (0xea), IRESOLUTION and
+  the OTST derating currents come from the PMI8998 register map that
+  patch 0191 reuses. They are not verified on the PMI632: only
+  0x43/0x44/0x46/0x4c (ITARGET, module enable, channel enable) are
+  confirmed by register dumps.
+- The DT limits (torch 500 mA, flash 1000 mA, 1.28 s) in 0192 are
+  conservative choices, not read from a source file we can cite.
+
+## C4: rear main camera S5KGM1, driver and device tree (#347, 2026-12-21)
+
+Step 3 of #347: the driver, written from the layer-2 description
+(`docs/clean-room/camera-raw-rear.md`) and its tables, on the model of the
+front camera's. Built; first phone test below ("First phone test"). Kernel branch
+`rear-cam-347` (off `qg-302`), patches 0195-0199:
+
+| Patch | What |
+|---|---|
+| 0195 | binding `samsung,s5kgm1` (the S5K2X5's, renamed) |
+| 0196 | `s5kgm1-regs.h`: init (639 writes) and 4000x3000 mode (342) tables, **PRIVATE** like 0158 (`docs/PUBLIC-SYNC.md`); the OTP write 0x0a02 is left out, the 3000 us wait after the soft reset (0x6010) kept |
+| 0197 | `s5kgm1.c` (`CONFIG_VIDEO_S5KGM1=m`): chip ID 0x08d1, one mode 4000x3000 RAW10 4 lanes, exposure, analogue gain, vblank, hblank, pixel rate, link frequency, test pattern, pixel array and crop rectangles |
+| 0198 | `motorola-doha-camera.ko rear=1`: enables the rear sensor node and its CAMSS endpoint |
+| 0199 | DT: sensor on `cci_i2c0` at 0x10, MCLK0 (gpio 34), reset gpio 48, CSIPHY 0; the shared supplies renamed |
+
+Build: `ANDROID=1 KOUT=~/android/doha-mainline-kernel-out-347
+mainline/build.sh config` then `kernel` (out dir copied from
+`out-qg`, config made on the branch); no warnings with `W=1` in the new or
+changed files, `checkpatch` clean apart from the MAINTAINERS note,
+`dt_binding_check` of the binding clean, `dtbs_check` of the doha DTB
+shows nothing about the camera nodes (only the known audio, APR and
+dtbo-sink complaints). The `doha-dtschema:2026.9` image was gone and was
+rebuilt as INTERCONNECT.md describes. `s5kgm1.ko` is in
+`mainline/camera/modules.txt`, so the next Android image carries it too;
+nothing loads it.
+
+Decisions, and what they rest on:
+
+- **Lanes**: `lane_assign` 0x4320 and lane mask 0x1f, the same as the
+  front camera's: data on PHY lanes 0, 2, 3, 4, clock on lane 1. Mainline
+  counts the data lanes without the clock lane, so the endpoint is the
+  front one's: `data-lanes = <0 1 2 3>`, `clock-lanes = <7>` on CAMSS
+  `port@0`, `<1 2 3 4>` on the sensor.
+- **Rear camera off by default.** CAMSS waits for the sensors of all its
+  enabled endpoints. With the rear node always on, a rear sensor that
+  doesn't probe (or a missing `s5kgm1.ko`) would stop the working front
+  camera. So the sensor and its CAMSS endpoint are `disabled`, and
+  `motorola-doha-camera.ko rear=1` (load time only) enables both before
+  the CCI and CAMSS. Without the parameter nothing changes for the front
+  camera and the Android image.
+- **Shared supplies**: the vendor DT gives the front and the rear sensor
+  the same AVDD (gpio 49) and DVDD (gpio 45) switches, so
+  `vreg_cam_front_avdd/dvdd` became `vreg_cam_avdd/dvdd` (regulator names
+  `cam_avdd`, `cam_dvdd`) and both sensors use them; refcounting keeps
+  them on while either sensor is powered.
+- **Power sequence** as observed: reset asserted, AVDD, DVDD, VIO (L12A),
+  reset released, MCLK0 24 MHz; off in reverse. Waits are the front
+  driver's (longer than the stock ones). The stock sequence also switches
+  the actuator supply (gpio 47) on first; the driver doesn't (see below).
+- **Link frequency 600 MHz** (guess): the output PLL (24 MHz / 3 * 150 =
+  1200 MHz) taken as the lane rate, the same reading as the front's 750 MHz.
+  A 4000-pixel RAW10 line in 5024 pixel clocks at 482 MHz needs at least
+  960 Mbit/s per lane, so 600 Mbit/s (applying 0x0312 as a divider) is too
+  slow; 1200 Mbit/s is the only fit. CAMSS's settle count follows from it.
+- **Pixel rate 482 MHz** (guess): 24 MHz / 6 * 241 / 8 * 4, giving
+  30.0 fps with the mode's 5024 x 3196.
+- **Bayer order GRBG** (guess, as the front sensor): the capture doesn't
+  say. Test pattern 2 (colour bars) shows it.
+- Exposure 8 .. VTS - 8 (default 1000 lines, our choice), analogue gain
+  0x20 (1x, assumed) .. 0x200, VTS up to 0xffff, test pattern register
+  0x0600 (CCS, as the front sensor). The stock per-frame block also writes
+  four digital gains (0x020e..0x0215, 1x) under group hold; the driver
+  doesn't.
+- Pixel array 8032x6032 with the window 8000x6000 at (16, 16) (the mode's
+  window in binned units, doubled; the far margins are assumed).
+- `rotation = <270>`, `orientation = <1>`: stock mount angle 90, and
+  libcamera's Android HAL reports 360 - rotation (patch 0173's reasoning).
+- **DW9767 actuator left out**: its init and region tables were not
+  captured (camera-raw-rear.md, Actuator). It sits on the same bus (7-bit
+  0x0c); its supply is gpio 47. Fixed focus until then.
+
+To check on the phone (in this order of risk):
+
+1. Chip ID read: `cci` step. If it fails, try AVDD/DVDD with the AF supply
+   (gpio 47) on as well, as the stock sequence does.
+2. The front camera still works without `rear=1` (renamed regulators).
+3. Frames arrive at all (link frequency/settle count, lanes); then the
+   frame rate (pixel rate), stride of a 4000-pixel line (5000 bytes; the
+   script takes the VFE's size image), Bayer order with test pattern 2,
+   PN9 (4) for bit errors, gain 0x20 = 1x and linearity as in section 3.7.
+4. Orientation on a lit picture.
+
+Test commands (section 3.6, test unit, Android test image built from
+`out-347` so that the modules' build ID matches; the image build itself is
+the next step):
+
+```
+cd mainline/camera
+KOUT=~/android/doha-mainline-kernel-out-347 ./camera-host.sh push
+CAM=rear ./camera-host.sh load
+CAM=rear ./camera-host.sh cci        # chip ID 0x08d1; enables the rear camera only
+CAM=rear ./camera-host.sh camss
+CAM=rear ./camera-host.sh setup      # csiphy0 -> csid0 -> ispif0 -> vfe0_rdi0, 4000x3000
+CAM=rear ./camera-host.sh ctrl test_pattern=2
+CAM=rear ./camera-host.sh capture 5
+./camera-host.sh pull /tmp/rear --width 4000 --height 3000 --stride <bytesperline> --rotate 270
+```
+
+The Android image's `doha-camera` service loads the front camera's modules
+at boot and holds CAMSS: set `persist.vendor.doha.camera 0` and reboot
+before these steps. There is no `cam` binary in the image; through
+libcamera (`cam -l`, `cam -c<id> --capture=5 --file=...`) the rear
+camera needs `rear=1` in `doha-camera.sh`, a libcamera sensor helper and
+a softISP tuning file for `s5kgm1`, like patch 0009 and `s5k2x5.yaml` of
+the front camera: step 4 of #347.
+
+### C4 first phone test (#347, 2026-12-21)
+
+Image `p347a-t2400-enforcing-adbkey` (p302r's boot.img repacked with the
+`out-347` `Image.gz` and DTB, timer 2400 s), test unit <test-unit>, one
+boot plus one restart (`persist.vendor.doha.camera 0`). Logs, raw frames
+and a 1/4-size preview: `~/doha/mainline/logs/p347a/` (a lit or dark room
+scene: keep local). All **observed**, one unit.
+
+| Step | Result |
+|---|---|
+| `cci` (`rear=1`) | chip ID **0x08d1** at the first try, without the AF supply (gpio 47) |
+| `camss` | first try `no CAMSS media device`: see below; then OK |
+| `setup`, `capture` | csiphy0 -> csid0 -> ispif0 -> vfe0_rdi0, 4000x3000, 5 frames of 15000000 bytes (5000 bytes per line), 29.95 fps, no SMMU fault, no kernel message |
+| Test pattern 2 | 8 bars, white, yellow, cyan, green, magenta, red, blue, black, 500 pixels each, exact 0/1023 values: **GRBG confirmed** (blue at odd row/even column, red at even row/odd column) |
+| Normal frame, defaults (exposure 1000, gain 0x20) | dark scene: black level 64, mean G 76.4, R 73.8, B 69.0, max 105 |
+| Exposure 3100, gain 256 | mean G 377, R 312, B 189, median 287, 99% 726, none saturated: G > R > B, a plausible raw spectrum before white balance |
+| Front camera after the regulator rename | no `rear=1`, fresh boot: chip ID 0x2185, `/dev/media0`, 5 frames of 7776000 bytes, 30.03 fps, mean G 72.9 R 70.7 B 67.7 (dark) |
+
+**`camss` waited for the front sensor.** The front camera's CAMSS endpoint
+is enabled whenever CAMSS is, so with only `s5kgm1` loaded CAMSS stayed
+deferred (`devices_deferred`: "supplier 3-0010 not ready"; 3-0010 is the
+front sensor, which `rear=1` enables too). Loading `s5k2x5.ko` made CAMSS
+probe and both sensors answer. Kernel unchanged; `camera-phone.sh` now
+loads `s5k2x5` in the rear run too. (An alternative for later: disable the
+front sensor and endpoint on `rear=1`, so that a rear run needs no front driver.)
+
+Open: the vblank minimum is 196 and the exposure maximum 3188, so the
+sensor's own limits are as set; with the default exposure of 1000 one
+5-frame run measured 24 fps for its last interval (the test pattern run
+30), not understood, one sample. Orientation on a lit scene with
+a known layout, PN9 bit errors, the real link frequency (600 MHz is
+what the control reports; the pixel rate gave 29.95 fps), gain
+linearity, and the actuator (fixed focus) are not tested. The
+`ctrl` run with test pattern 4 was not done.
+
+### C4 libcamera support for the rear camera (#347, step 4, 2026-12-21)
+
+**Built, not tested on the phone.**
+
+- libcamera patch `mainline/android/camera/patches/0037` (after 0036):
+  sensor helper `s5kgm1` (black level 4096 = 64 at 10 bit, from the
+  captures; gain `AnalogueGainLinear{1, 0, 0, 32}`: the driver's register
+  0x0204 runs 0x20 = 1x to 0x200 = 16x, the 1/32 step is the front sensor's,
+  not measured on this one; exposure margin 8, the driver's), sensor
+  properties (unit cell 0.8 um, test patterns 0/2/3/4 as the front,
+  delays 2 frames as the front, unmeasured), lens f/1.7 4.71 mm (vendor
+  camera data), `s5kgm1.yaml` softISP tuning (as `s5k2x5.yaml`, with the same
+  borrowed IMX708 colour matrix, so the colours are only plain) and
+  `s5kgm1-nocolour.yaml`. The nocolour copy is needed: the HAL's
+  `ipa-nocolour` directory replaces libcamera's whole search path, which is
+  what the CPU ISP uses by default.
+- `doha-camera.sh`: new property `persist.vendor.doha.camera.rear`
+  (labelled like the other camera switches; default unset = front only,
+  unchanged). With `1` (then reboot) it also loads `s5kgm1.ko`, passes
+  `rear=1` to `motorola-doha-camera.ko` and waits for the rear sensor and
+  its subdev. `s5k2x5.ko` is loaded in both cases, which CAMSS needs.
+  Not the default: a rear sensor that fails to probe would hold CAMSS, and so
+  the working front camera, back. Make it the default once the rear camera
+  has worked through libcamera. `loader-test.sh` covers it on the PC.
+- Image: `s5kgm1.ko` and the two tuning files are in the packages and in
+  `container-build.sh`'s list.
+- **Link frequency / pixel rate: no change.** The 482 MHz pixel rate at 10
+  bit over 4 lanes is 1205 Mbit/s per lane, the control's 600 MHz is 1200:
+  0.4 % apart, both derived (PLL 1200 MHz; the VFE input clocks of the
+  capture, 266.88 + 265.44 MHz, are no pixel rate). Nothing checks the pair:
+  CAMSS's `camss_get_link_freq` takes the LINK_FREQ control when there
+  is one (the pixel rate is only the fallback, and would give 602.5 MHz), and
+  libcamera's simple pipeline reads neither. So the kernel driver is
+  unchanged, and the 30 fps (29.95 measured) stays tied to the 482 MHz.
+- To test: `setprop persist.vendor.doha.camera.rear 1`, reboot; `cam -l`
+  should list two cameras, then a capture of each; check the exposure and
+  gain the AGC picks (gain 32 steps), the colour, the orientation, and that
+  the front camera still works with the rear one loaded. Without it the
+  front is as before. There is still no actuator (fixed focus).
+- Build: kernel `~/android/doha-mainline-kernel-out-347a` (Android config, a
+  reflink copy of `out-qg`; `config` + `kernel` took 30 s), image
+  `~/doha/mainline/android/p347b-t2400-enforcing-adbkey` (timer 2400 s,
+  `ADB_KEY`, enforcing). Checked in the product tree: both tuning files,
+  `s5kgm1.ko`, and `libcamera.so` knows `s5kgm1`.
+
+### C4 libcamera phone test (#347, p347b, 2026-12-21)
+
+Image `p347b-t2400-enforcing-adbkey` on test unit <test-unit> (`test-boot.sh
+run`, then `persist.vendor.doha.camera.rear 1` and `test-boot.sh restart`;
+returned with `doha_return.sh`). Logs and a 1/4-size preview:
+`~/doha/mainline/logs/p347b/` (room scene: keep local). **Observed**, one unit.
+
+- **Front only (default)**: `cam -l` lists the front camera; 5+ frames, 2872x2160 ABGR.
+- **`rear=1`**: `cam -l` lists two cameras (the order of the list changes
+  between runs: select by name, `-c '/base/soc@0/cci@5c0c000/i2c-bus@0/camera@10'`
+  is the rear). `s5kgm1 2-0010: chip ID 0x08d1` and `s5k2x5 3-0010: chip ID
+  0x2185` at boot, CAMSS enabled, no CAMSS deferral, no SMMU fault from the
+  camera (the only `arm-smmu` fault in dmesg is the display's `c600000.iommu`
+  at 1.95 s). `dumpsys media.camera`: 2 devices (Back, Front).
+- **Rear through `cam`**: 4000x3000 ABGR (48384000 bytes, stride 16128), 12
+  frames. 30 fps for the first frames (30.40, 29.61, 30.13), then 5-10 fps: the
+  CPU softISP at 12 MP cannot keep up (the front's 5.5 MP did 15-30 fps).
+  The AGC ran: exposure 10423-11705 us, gain 32 (1x), the room lit by one lamp.
+  Mean of a saved frame R 38.5, G 38.8, B 38.6 of 255: grey, as the tuning has
+  no colour curve. Orientation not checked by me: the preview PNG is for the owner.
+- **Front with the rear loaded**: 12 frames, 15 fps at 66.6 ms exposure and
+  gain 16 (a dim room), 30 fps in the first frames. Still works.
+- **`cam` caveat**: the image has no `cam`; the test used the old
+  `camera-tools/libcamera/out` build (v0.8.0+79, before patch 0037). It has no
+  `s5kgm1` helper (warnings "No static properties", "Failed to create camera
+  sensor helper"), so the rear numbers above (gain, exposure) are from a
+  fallback. It also has no signed IPA, so it used a stale hard-coded path (its
+  `/data/local/tmp/libcamera` IPA was empty: no softISP for the first `cam -l`,
+  then the `out/` one). The image's own libcamera could not be used with this `cam`
+  (symbol mismatch).
+- **Android path (the image's libcamera, with patch 0037)**: starting the
+  camera intent opened Aperture on camera 0 = rear
+  (`org.lineageos.aperture`, "Device 0 is open"). The HAL picked
+  `/vendor/etc/libcamera/ipa-nocolour/softisp/s5kgm1.yaml`, configured 2
+  streams from 3992x3000 (NV12), input `4000x3000-GRBG-10-CSI2P stride 5000`,
+  `Debayer processed 30 frames in 1295288us, 43176 us/frame` (23 fps, CPU).
+  No "sensor helper" warning for the HAL. Logged errors: `Camera ... not
+  described in the HAL configuration file` for both cameras (as the front
+  before) and the AWB `colourGains` warning.
+- Not tested: orientation, colour, gain linearity, long exposure, the real
+  gain step (1/32 is the front's), photo capture and video on the rear.
+
+#### C4 rear photo and video (p347c, 2026-12-21)
+
+Image `p253k-t2400-enforcing-adbkey`, test unit <test-unit>, `rear=1`, setup
+wizard skipped (`device_provisioned 1`, `user_setup_complete 1`, and
+`pm disable-user org.lineageos.setupwizard`). Logs and 1/4-size copies:
+`~/doha/mainline/logs/p347c/` (room scene: keep local). **Observed**, one unit.
+Aperture driven by `am start -a android.media.action.STILL_IMAGE_CAMERA` and taps.
+
+- **Photo works on the rear**: the intent opens camera id 1 first (HAL log
+  `Input 4000x3000-GRBG-10-CSI2P`, 44 ms/frame debayer). Shutter tap to JPEG
+  in /sdcard/DCIM/Camera: ~0.5 s. JPEG 2000x1500 (Aperture's choice from the
+  offered 3992x3000 ... 320x240), 1.3 MB, EXIF `manufacturer=libcamera`.
+  The flip button gave id 0: 2872x2160 (the front sensor, 24 ms/frame), 2.0 MB.
+- **Video works**: 1920x1080 H.264 through the hardware `c2.v4l2.avc.encoder`
+  (Codec2) plus the AAC encoder, ~5.5 s, 7.3 MB, 106 frames = **19.4 fps**
+  (CPU softISP bound at 12 MP; the 30 fps request is not met). Start tap to
+  stop tap 6.1 s. No camera, Codec2 or OMX error in logcat.
+- **Facing labels are right; only the camera ids change between boots**
+  (checked from the logs after the run). p347c `dumpsys-cam.txt`:
+  libcamera/0 = `Facing: Front`, no flash, pixel array 5776x4336 (S5K2X5);
+  libcamera/1 = `Facing: Back`, flash, 8032x6032 (S5KGM1). In p253k the order
+  was the other way round. The labels come from the DT `orientation`
+  (front 0 in patch 0161, back 1 in patch 0199). The HAL's `cameraAdded()`
+  hands out the next free id in the order libcamera adds the cameras, which
+  is not fixed. The torch follows the facing (patch 0038 gates on
+  `CAMERA_FACING_BACK`), so it is always on the S5KGM1. Apps see the facing,
+  so they're fine; only tests or scripts that hard-code "id 0 = rear" break.
+  A possible fix: give stable ids in the HAL (back first, or sort by sensor
+  path). Low priority.
+- dmesg: no SMMU or CAMSS error (only a SELinux "could not stat genpd devlink"
+  line); no avc denial in logcat or dmesg.
+- Returned with `doha_return.sh p347c-done`: LineageOS 24.0 up, no SIM, data
+  off, no MOBILE network, only a link-local rmnet address.
+
+## Torch through the camera HAL (#253), 2026-12-20
+
+Approach: libcamera patch 0038 (the stock Android path, no new HAL): the rear
+camera reports `FLASH_INFO_AVAILABLE` when `/sys/class/leds/white:flash` is
+writable, and the module's `set_torch_mode` writes brightness 26 (of 255, the
+level seen lit) or 0 there. The provider also writes 0 at start, so a crash
+doesn't leave it on. Strobe/flash mode is never used. Rights: kernel built-in
+`LEDS_QCOM_FLASH` (config-doha.fragment), ueventd gives the node to
+`cameraserver` (the provider's uid), SELinux labels the LED's device
+directory `sysfs_leds` and lets `hal_camera_default` write it.
+
+**The QS tile still can't work**: the HAL exposes only the front camera
+(S5K2X5, `Facing: Front`), and SystemUI's flashlight picks a camera with a
+flash unit that faces back. So the patch gates on `CAMERA_FACING_BACK`; the
+tile works once a rear camera is exposed: since #347 that is
+`persist.vendor.doha.camera.rear 1` (default still 0; making it the default
+is an open decision, so the tile needs rear=1 for now). Not pretending the front
+camera has the LED.
+
+Tested (run p253g, a test-only image that dropped the facing gate, logs
+`~/doha/mainline/logs/p253g/`): `CameraManager.setTorchMode("0", ...)` from an
+app_process program: LED node 26 for ~2.4 s, then 0; camera service logged
+torch on/off; no avc denials. Without the ueventd rule the provider's
+`access(W_OK)` failed (node was root 0644): p253f showed no flash unit.
+
+Rebased on master after #347 (2026-12-21): the torch patch is now 0038, after
+the S5KGM1 patch 0037 (both touch `camera_capabilities.cpp`; the series
+applies to the pinned libcamera). Image `p253h-t2400-enforcing-adbkey` in
+`~/doha/mainline/android/` (timer 2400 s, `ADB_KEY`, enforcing). Kernel:
+branch `rear-cam-347` as is (it already holds the flash patches 0190-0192 as
+0e41ed475/448342cf1/e03043ae2 and the rear camera 0195-0199; `flash-253b` is
+off `bt-331` and is not needed), out dir
+`~/android/doha-mainline-kernel-out-253h` (copy of 347a, reconfigured:
+`LEDS_QCOM_FLASH=y`, `LEDS_CLASS_FLASH=y`, `VIDEO_S5KGM1=m`). The tile needs
+`setprop persist.vendor.doha.camera.rear 1` and `test-boot.sh restart`;
+making rear=1 the default is an open decision. Not yet tested on the phone.
+
+### Torch p253h phone test (2026-12-21)
+
+Image `p253h-t2400-enforcing-adbkey`, rear=1, logs `~/doha/mainline/logs/p253h/`.
+**Observed**, one unit. The HAL side works, the QS tile does not appear:
+
+- `dumpsys media.camera`: device 1 `Has a flash unit: true`, `Facing: Back`;
+  `/sys/class/leds/white:flash/brightness` is `-rw-rw---- cameraserver
+  cameraserver`. S5KGM1 probed (chip ID 0x08d1). No avc denial from the camera,
+  the LED or SystemUI (only mediaprovider's `/data/local/tmp`).
+- **No flashlight tile**: SystemUI's `FlashlightControllerImpl` sets
+  `mHasFlashlight` from `PackageManager.FEATURE_CAMERA_FLASH` and never looks
+  at the camera without it. `doha-camera-features.xml` declares only
+  `camera.any`/`camera.front` (`pm list features`), so `dumpsys` shows
+  `mCameraId=null`, and `cmd statusbar set-tiles ...flashlight...` drops the
+  tile (`sysui_qs_tiles` reverts). So the tile needs `android.hardware.camera.flash`
+  (and the back camera, `android.hardware.camera`) declared when rear=1. Not
+  done in the image: the file is static and declaring a back camera with rear=0
+  breaks CameraX (#239). Needs a rear-dependent feature file or rear=1 as default.
+- The tile/torch was **not** toggled: I tried a bind-mounted features file
+  plus `stop; start` of the framework, and the phone went to LineageOS
+  recovery (cause not collected), so the run ended there. LineageOS needed
+  `fastboot erase userdata` (mainline-formatted /data, zygote restart loop);
+  doha_return.sh was not used. Mobile data check after boot: no SIM, no MOBILE
+  network, no rmnet address.
+
+### Torch: rear-dependent features file (p253i, 2026-12-21)
+
+The tile needs `android.hardware.camera` and `android.hardware.camera.flash`
+(p253h), but a declared back camera breaks CameraX with rear=0 (#239). So the
+image ships two features files and `doha-camera.rc` picks one at boot:
+`/vendor/etc/doha-camera/features-0.xml` (front only, same as the file in
+`permissions/`) and `features-1.xml` (`doha-camera-features-rear.xml`: camera.any,
+front, camera, flash; no autofocus, the sensor has no AF driver). An
+`on post-fs-data` command does `mount none
+/vendor/etc/doha-camera/features-${persist.vendor.doha.camera.rear:-0}.xml
+/vendor/etc/permissions/doha-camera-features.xml bind`; init expands the
+property when the command runs. SELinux: `allow init vendor_file:file mounton`
+(vendor `init.te`; the stock policy only allows mounton on vendor_file dirs).
+
+Why the order holds (system/core/rootdir/init.rc of the tree): `late-init`
+triggers `post-fs-data` and later `zygote-start` as separate events, so zygote
+starts only after the whole post-fs-data action list ran. Inside that list the
+stock `load_persist_props` (line ~766, followed by a wait for
+`ro.persistent_properties.ready`) comes before our command, because
+`/vendor/etc/init/*.rc` is parsed after init.rc and same-trigger commands keep
+parse order. Don't use `on load_persist_props_action`: it is a nested
+`trigger`, queued behind `zygote-start`. A `on property:...rear=1` trigger would
+also be queued behind it, a race with system_server's read of
+`/vendor/etc/permissions` (SystemConfig reads it once at start).
+Not yet tested on the phone: check `pm list features` shows camera.flash and
+`dumpsys statusbar`/`cmd statusbar set-tiles` keeps the flashlight tile.
+
+A framework restart (`stop; start`) falls into recovery through RescueParty
+(p253h) unless `setprop persist.sys.disable_rescue true` is set first. A reboot
+is the plain way to apply a features change, since the mount is done in init.
+
+#### p253i phone test (2026-12-21): features mount denied by SELinux
+
+Image `p253i-t2400-enforcing-adbkey`, logs `~/doha/mainline/logs/p253i/`.
+**Observed**, one unit, rear=0 only: the bind mount never happened.
+`pm list features` shows camera.any and camera.front (same as the static file,
+so rear=0 is fine), but `doha-camera.rc`'s mount failed at boot:
+`Command 'mount none /vendor/etc/doha-camera/features-0.xml ...
+doha-camera-features.xml bind' ... failed: mount() failed: Permission denied`,
+`avc: denied { mounton } for comm="init" path="/vendor/etc/permissions/doha-camera-features.xml"
+scontext=u:r:init:s0 tcontext=u:object_r:vendor_configs_file:s0 tclass=file`.
+The file's type is `vendor_configs_file`, not `vendor_file`, so the rule in
+`sepolicy/vendor/init.te` (`allow init vendor_file:file mounton`) is the wrong
+type. Fix: `allow init vendor_configs_file:file mounton;`. rear=1, the tile
+and the LED toggle were not run (the mount can't work without the fix).
+Phone returned to LineageOS with `doha_return.sh`; no SIM, no MOBILE network,
+no rmnet address.
+
+#### p253j phone test (2026-12-21): mount works, tile still does not toggle the LED off
+
+Image `p253j-t2400-enforcing-adbkey` (init.te: `allow init vendor_configs_file:file
+mounton`; no neverallow), logs `~/doha/mainline/logs/p253j/`. **Observed**, one unit:
+
+- rear=0: bind mount present (`mount` lists `doha-camera-features.xml`, erofs),
+  `pm list features` camera.any + camera.front only, no init mounton failure, no avc.
+- rear=1 (`setprop persist.vendor.doha.camera.rear 1`, `test-boot.sh restart`): mount
+  OK, `pm list features` has camera.any, camera.front, **camera.flash** but not
+  `android.hardware.camera` (cause not checked; the tile needs only camera.flash).
+  `dumpsys media.camera`: device 1 `Facing: Back`, `Has a flash unit: true`. No avc.
+- The flashlight tile **appears** in quick settings (with the setup wizard disabled as in
+  ANDROID-USERSPACE.md section on the GPU frame times). Tapping it lights the LED
+  (`white:flash/brightness` 26, camera service logs `Torch for camera id 1 turned on for
+  client PID 1145`), but every further tap logs "turned on" again and the LED stays at 26:
+  the tile never switches it off. `dumpsys activity service SystemUIService` shows
+  `mCameraId=null mFlashlightEnabled=false mTorchAvailable=false` even though SystemUI
+  set the torch, so SystemUI gets no `onTorchModeChanged` (or its camera-id lookup
+  fails) and believes the torch is off. Not understood yet; I wrote 0 to the LED node
+  by hand (it never stayed on more than ~1 min, the 3 s limit was missed). Open: why the
+  torch callback does not reach SystemUI (check CameraService torch status
+  notification, `FlashlightControllerImpl.getCameraId` with the S5KGM1 logical-camera
+  rule).
+- Phone returned to LineageOS 24.0 with `doha_return.sh p253j-done`; no SIM, no MOBILE
+  network, no rmnet address.
+
+#### Torch: causes of p253j and the fix (p253k, 2026-12-21)
+
+Found in the source, not yet tested on the phone:
+
+- **The tile only ever turns the torch on**: the HAL never reported the torch
+  status. `hal_set_torch_mode` (patch 0038) wrote the LED but did not call
+  `torch_mode_status_change`, which `camera_common.h` requires ("the framework
+  calling set_torch_mode() successfully must trigger TORCH_MODE_STATUS_AVAILABLE_OFF
+  or TORCH_MODE_STATUS_AVAILABLE_ON callback"). The camera service keeps
+  `mTorchStatusMap` only from that callback (`CameraService::onTorchStatusChangedLocked`;
+  it starts at `AVAILABLE_OFF` when the device is added), so SystemUI only ever got
+  `onTorchModeChanged(1, false)`. The tile on LineageOS 24 does not use
+  `FlashlightControllerImpl` (whence its idle `mCameraId=null` in the dump) but
+  `flashlight/data/repository/FlashlightRepository.kt`: `setEnabled` calls
+  `setTorchMode` only if `enabled != currentState.enabled`, and its state stays
+  "off", so every tap asks for "on". Fix: patch 0038 keeps the provider's callbacks
+  from `set_callbacks` and reports `AVAILABLE_ON`/`AVAILABLE_OFF` after each
+  successful LED write (the provider's `sTorchModeStatusChange` passes it on to
+  `ICameraProviderCallback::torchModeStatusChange`).
+- **No `android.hardware.camera` with rear=1**: the logcat of p253j says
+  `SystemConfig: Skipping feature addition for compile-time disabled feature:
+  android.hardware.camera`. Soong (`build/soong/systemfeatures/system_features.go`,
+  `uniquePossibleFeatureXmlPaths`) compiles the `<unavailable-feature>` entries of
+  every PRODUCT_COPY_FILES xml in `*/etc/permissions` into `RoSystemFeatures`
+  (`FEATURE_CAMERA: return false`), so the static front-only file disabled the
+  feature at build time and no bind mount can bring it back. Fix:
+  `doha-camera-features.xml` in `permissions/` is now a `prebuilt_etc` module
+  (`rootdir/camera/Android.bp`), which that scan does not read; same content, and
+  `features-0.xml` still removes the feature at run time with rear=0.
+
+Image `p253k-t2400-enforcing-adbkey` (same kernel and env as p253j). Phone test:
+rear=1: `pm list features` has `android.hardware.camera` and `camera.flash`;
+tile tap on then off (`dumpsys media.camera` torch events "on" then "off", LED
+26 then 0, tile state follows); with rear=0 `android.hardware.camera` stays
+absent and CameraX (#239) still starts.
+
+#### p253k phone test (2026-12-21): the tile switches the torch on and off
+
+Image `p253k-t2400-enforcing-adbkey`, test unit <test-unit>, logs
+`~/doha/mainline/logs/p253k/`. **Observed**, one unit (FPC/Tianma variant;
+other units not tested). Setup wizard skipped as in p253j; the tile was added
+with `cmd statusbar set-tiles flashlight,wifi,...` (writing `sysui_qs_tiles`
+alone did not show it) and tapped with `input tap` on its position.
+
+- **rear=0**: `pm list features` has camera.any and camera.front only (no
+  `android.hardware.camera`). Aperture starts, `Device 0 is open` (Front), no CameraX
+  error or exception in the logcat.
+- **rear=1** (`test-boot.sh restart`): `pm list features` now has
+  `android.hardware.camera`, `.any`, `.flash`, `.front`: the `prebuilt_etc` move works.
+  `dumpsys media.camera` (once the provider is up, ~35 s after boot: before that it
+  lists 0 devices): device 0 `Facing: Back`, `Has a flash unit: true`; device 1 Front.
+- **Tile, 2 rounds**: tap on -> `white:flash/brightness` 26, tile `checked=true`;
+  tap off (1 s later) -> 0, tile `checked=false`. Camera service: `Torch for camera
+  id 0 turned on/off/on/off for client PID 1122`. The off tap was needed only once per
+  round; no manual write to the LED. No avc (logcat and dmesg), no ANR/hang/provider
+  death. The p253j bug (never off) is fixed by the status callback.
+- Not seen: `FlashlightControllerImpl`'s dump still says `mCameraId=null` (the tile
+  uses the FlashlightRepository, as noted above).
+- Returned with `doha_return.sh p253k-done`; LineageOS 24.0 up, no SIM, no MOBILE
+  network, no rmnet address except a link-local fe80.
