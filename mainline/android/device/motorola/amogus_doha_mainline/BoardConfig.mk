@@ -116,6 +116,10 @@ BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_SYSTEM_EXTIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_PRODUCTIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := erofs
+# 4 KiB pcluster eliminates 64x random-read amplification on eMMC 5.1,
+# and lz4hc,12 maximizes headroom inside the 3.854 GiB retrofit super.
+BOARD_EROFS_PCLUSTER_SIZE := 4096
+BOARD_EROFS_COMPRESSOR := lz4hc,12
 TARGET_USERIMAGES_USE_EXT4 := true
 TARGET_USERIMAGES_USE_F2FS := true
 # Android 17's aconfigd keeps its flag storage in /metadata/aconfig.

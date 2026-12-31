@@ -1,0 +1,30 @@
+diff --git a/telephony/java/com/android/internal/telephony/gsm/SmsMessage.java b/telephony/java/com/android/internal/telephony/gsm/SmsMessage.java
+index d12dc24da..d12c6243d 100644
+--- a/telephony/java/com/android/internal/telephony/gsm/SmsMessage.java
++++ b/telephony/java/com/android/internal/telephony/gsm/SmsMessage.java
+@@ -950,8 +950,8 @@ public class SmsMessage extends SmsMessageBase {
+         }
+ 
+         /**
+-         * Parses an SC timestamp and returns a currentTimeMillis()-style timestamp, or 0 if
+-         * invalid.
++         * Parses an SC timestamp and returns a currentTimeMillis()-style timestamp. Falls back to
++         * the current time when the PDU carries an out-of-range field.
+          */
+         long getSCTimestampMillis() {
+             // TP-Service-Centre-Time-Stamp
+@@ -991,9 +991,12 @@ public class SmsMessage extends SmsMessageBase {
+                 // Convert to milliseconds.
+                 return epochSeconds * 1000;
+             } catch (DateTimeException ex) {
+-                Rlog.e(LOG_TAG, "Invalid timestamp", ex);
++                // A malformed SCTS (month 0 was seen from both BSNL and JIO SMSCs in the
++                // 2026-11-26 bugreport) must not date the message to 1970, and a stack
++                // trace per PDU floods the radio buffer.
++                Rlog.w(LOG_TAG, "Invalid SCTS, using receive time: " + ex.getMessage());
++                return System.currentTimeMillis();
+             }
+-            return 0;
+         }
+ 
+         /**
