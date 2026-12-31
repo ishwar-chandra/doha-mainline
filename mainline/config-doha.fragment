@@ -336,7 +336,7 @@ CONFIG_HW_RANDOM_QCOM=y
 # hand in an out dir and copied from there, so a new out dir lost them. A
 # kernel tree without the drafts only warns that the symbols are unknown.
 # SX933X checks the chip id and gives up if it differs. FPC1020_TEE can't tell
-# FPC from Egis: on a phone with the Egis sensor it only holds the sensor's
-# supplies, reset and IRQ, and nothing uses it (as in every image since p1233).
+# FPC from Egis and shares the exact same sideband GPIOs (92/93/127/128): build
+# as a module so Egis units never have their fingerprint GPIOs claimed at boot.
 CONFIG_SX933X=y
-CONFIG_FPC1020_TEE=y
+CONFIG_FPC1020_TEE=m
