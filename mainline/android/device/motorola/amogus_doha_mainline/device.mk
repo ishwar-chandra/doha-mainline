@@ -647,9 +647,10 @@ PRODUCT_PRODUCT_PROPERTIES += \
 # stays off by default.
 # persist.* values stored in /data/property (setprop) override these
 # defaults; init only loads the build.prop value when nothing is stored.
+DOHA_IMS_PLMN ?= 405871
 PRODUCT_VENDOR_PROPERTIES += \
     persist.vendor.radio.open.ims=1 \
-    persist.vendor.radio.open.ims_plmn=20499
+    persist.vendor.radio.open.ims_plmn=$(DOHA_IMS_PLMN)
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.telephony.radio.access.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.radio.access.xml \
     frameworks/native/data/etc/android.hardware.telephony.subscription.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.subscription.xml \

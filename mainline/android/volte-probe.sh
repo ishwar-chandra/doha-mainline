@@ -34,7 +34,7 @@ set -u
 
 VP_DIR=/data/local/tmp
 VP_BIN=$VP_DIR/qmi-probe-volte
-VP_NUMERIC=20499
+VP_NUMERIC=${VP_NUMERIC:-20499}
 VP_PROPS='gsm.sim.state gsm.sim.operator.alpha gsm.sim.operator.numeric gsm.operator.alpha gsm.operator.numeric gsm.network.type ro.boot.radio ro.boot.dualsim persist.vendor.radio.open.data persist.vendor.radio.open.ims'
 
 # vp_sim_check: 0 only for a DataSIM (a slot with numeric 20499 and no
