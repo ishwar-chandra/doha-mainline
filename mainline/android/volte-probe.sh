@@ -43,8 +43,9 @@ vp_sim_check() {
 	local num alpha
 	num=$(doha_sh_out getprop gsm.sim.operator.numeric) || { echo "refusing: phone not reachable, SIM unknown" >&2; return 3; }
 	alpha=$(doha_sh_out getprop gsm.sim.operator.alpha) || { echo "refusing: phone not reachable, SIM unknown" >&2; return 3; }
-	if printf '%s' "$alpha" | grep -qi othersim; then
-		echo "refusing: SIM is '$alpha' (othersim): mobile data costs money. Put the DataSIM in." >&2; return 3
+	local other=${DOHA_OTHER_SIM_ALPHA:-othersim}
+	if [ -n "$other" ] && printf '%s' "$alpha" | grep -qiF -- "$other"; then
+		echo "refusing: SIM is '$alpha' ($other): mobile data costs money. Put the DataSIM in." >&2; return 3
 	fi
 	if ! printf '%s' "$num" | tr ',' '\n' | grep -qx "$VP_NUMERIC"; then
 		echo "refusing: SIM operator '${num:-none}' ('${alpha:-none}') is not DataSIM ($VP_NUMERIC). Nothing was run." >&2; return 3

@@ -210,9 +210,10 @@ doha_othersim_guard() {
 		echo "ABORT: a SIM is present but its operator name stays empty: can't tell othersim from DataSIM, mobile data turned off." >&2
 		return 3
 	fi
-	if printf '%s' "$op" | grep -qi othersim; then
+	local other=${DOHA_OTHER_SIM_ALPHA:-othersim}
+	if [ -n "$other" ] && printf '%s' "$op" | grep -qiF -- "$other"; then
 		doha_data_off
-		echo "ABORT: SIM is '$op' (othersim): mobile data costs money, turned off. Use the DataSIM." >&2
+		echo "ABORT: SIM is '$op' ($other): mobile data costs money, turned off. Use the DataSIM." >&2
 		return 3
 	fi
 	return 0
