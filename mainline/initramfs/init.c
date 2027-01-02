@@ -3094,12 +3094,12 @@ static unsigned long chg_test(unsigned long since)
 static long max_thermal_mc(void)
 {
 	DIR *d = opendir("/sys/class/thermal");
-	struct dirent *de;
+	struct dirent ent, *de;
 	long best = -1;
 
 	if (!d)
 		return -1;
-	while ((de = readdir(d)) != NULL) {
+	while (readdir_r(d, &ent, &de) == 0 && de) {
 		char path[128], buf[32];
 		int fd;
 		ssize_t n;
