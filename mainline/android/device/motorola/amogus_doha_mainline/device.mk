@@ -455,12 +455,12 @@ PRODUCT_PACKAGES += \
 # rootdir/power/powerhint.json is the regular build's (device/motorola/amogus)
 # on mainline's nodes; ANDROID-USERSPACE.md, "Power HAL", has what differs.
 PRODUCT_SOONG_NAMESPACES += \
-    device/motorola/common \
     hardware/google/interfaces \
     hardware/google/pixel \
-    hardware/google/pixel/power-libperfmgr
+    hardware/google/pixel/power-libperfmgr \
+    hardware/lineage/interfaces/power-libperfmgr
 PRODUCT_PACKAGES += \
-    android.hardware.power-service.moto-common
+    android.hardware.power-service.lineage-libperfmgr
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/power/powerhint.json:$(TARGET_COPY_OUT_VENDOR)/etc/powerhint.json
 

@@ -47,7 +47,7 @@
 
 ### Services
 # Power HAL (#1093), device/motorola/common
-/vendor/bin/hw/android\.hardware\.power-service\.moto-common   u:object_r:hal_power_default_exec:s0
+/vendor/bin/hw/android\.hardware\.power-service\.lineage-libperfmgr   u:object_r:hal_power_default_exec:s0
 # NXP NFC HAL (#235), hardware/nxp/nfc/snxxx
 /vendor/bin/hw/android\.hardware\.nfc-service\.nxp   u:object_r:hal_nfc_default_exec:s0
 /vendor/bin/doha-audio-init     u:object_r:doha_audio_init_exec:s0

@@ -22,7 +22,7 @@ check_files() {
 		vendor/bin/hw/android.hardware.boot-service.qti \
 		vendor/bin/hw/android.hardware.graphics.allocator-service.minigbm \
 		vendor/bin/hw/android.hardware.health-service.example \
-		vendor/bin/hw/android.hardware.power-service.moto-common \
+		vendor/bin/hw/android.hardware.power-service.lineage-libperfmgr \
 		vendor/etc/powerhint.json \
 		vendor/etc/task_profiles.json \
 		vendor/bin/hw/android.hardware.security.keymint-service.nonsecure \
@@ -483,6 +483,12 @@ check_gapps() {
 		product/etc/default-permissions/default-permissions-google.xml \
 		product/overlay/GmsOverlay.apk
 	)
+	if [ "${DOHA_NIKGAPPS:-0}" = 1 ]; then
+		for f in 			product/priv-app/Phonesky/Phonesky.apk 			system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk 			product/etc/sysconfig/google.xml; do
+			[ -e "$product/$f" ] || { echo "nikgapps build without /$f"; missing=1; }
+		done
+		return 0
+	fi
 	for f in "${files[@]}"; do
 		if [ "${DOHA_GAPPS:-0}" = 1 ]; then
 			[ -e "$product/$f" ] || { echo "gapps build without /$f"; missing=1; }
