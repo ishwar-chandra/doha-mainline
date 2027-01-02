@@ -126,9 +126,8 @@ check_files() {
 check_camera() {
 	# The camera (#239) can be turned off, and nothing loads its modules at boot:
 	# wrong register accesses hang the phone.
-	# Public copy: s5k2x5.ko and s5kgm1.ko need patches 0158, 0196 and 0204, which are not in this
-	# repository, so the camera is off (=0) and check_files doesn't look for the two modules.
-	grep -qx 'persist.vendor.doha.camera=0' "$product/vendor/build.prop" ||
+	# Camera is =0 in public builds without sensor blobs and =1 when s5k2x5.ko / s5kgm1.ko are staged.
+	grep -qxE 'persist\.vendor\.doha\.camera=[01]' "$product/vendor/build.prop" ||
 		{ echo "vendor/build.prop lacks persist.vendor.doha.camera"; missing=1; }
 	# What the provider needs to register, or init restarts it forever
 	grep -q '^android.hardware.camera.provider.ICameraProvider/libcamera/0[[:space:]]*u:object_r:hal_camera_service:s0' \
