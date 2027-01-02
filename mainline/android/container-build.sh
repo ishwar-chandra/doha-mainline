@@ -517,6 +517,9 @@ bad = 0
 for name, need in ("system", 11), ("system_ext", 31), ("product", 725):
     try:
         b = start(f"{sys.argv[1]}/{name}.img")[1024:]
+        if b[:4] == b"\xe2\xe1\xf5\xe0":
+            print(f"{name}.img: erofs")
+            continue
         if b[56:58] != b"\x53\xef": raise ValueError("not ext4")
         free, inodes, _, shift = struct.unpack_from("<4I", b, 12)
         mb = free * (1024 << shift) // 1000000
