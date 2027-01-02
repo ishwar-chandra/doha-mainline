@@ -3090,6 +3090,113 @@ static unsigned long chg_test(unsigned long since)
 	return since;
 }
 
+/* ---- RAM-only CPU + DRAM + thermal stress test (doha.stresstest=1) ---- */
+static long max_thermal_mc(void)
+{
+	DIR *d = opendir("/sys/class/thermal");
+	struct dirent *de;
+	long best = -1;
+
+	if (!d)
+		return -1;
+	while ((de = readdir(d)) != NULL) {
+		char path[128], buf[32];
+		int fd;
+		ssize_t n;
+		long v = 0;
+		int neg = 0, i = 0;
+
+		if (strncmp(de->d_name, "thermal_zone", 12) != 0)
+			continue;
+		snprintf(path, sizeof(path), "/sys/class/thermal/%s/temp", de->d_name);
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			continue;
+		n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n <= 0)
+			continue;
+		buf[n] = 0;
+		if (buf[0] == '-') {
+			neg = 1;
+			i = 1;
+		}
+		for (; buf[i] >= '0' && buf[i] <= '9'; i++)
+			v = v * 10 + (buf[i] - '0');
+		if (neg)
+			v = -v;
+		if (v > best && v < 150000)
+			best = v;
+	}
+	closedir(d);
+	return best;
+}
+
+static void stress_test(void)
+{
+	const size_t mem_bytes = 64UL * 1024UL * 1024UL;
+	const int nworkers = 4, cpu_secs = 10;
+	long t0 = max_thermal_mc(), t1;
+	pid_t pids[4];
+	int i, ok_workers = 0, mem_errs = 0;
+	uint32_t *buf;
+	char l[192];
+
+	rep("stresstest: starting (4 CPU workers x 10 s + 64 MiB DRAM pattern check)");
+	for (i = 0; i < nworkers; i++) {
+		pid_t pid = fork();
+
+		if (pid == 0) {
+			time_t end = time(NULL) + cpu_secs;
+			volatile uint32_t acc = (uint32_t)(0x9e3779b9U ^ (uint32_t)i);
+
+			while (time(NULL) < end) {
+				int k;
+
+				for (k = 0; k < 4096; k++)
+					acc = (acc * 1664525U) + 1013904223U;
+			}
+			_exit(acc == 0 ? 0 : 0);
+		}
+		pids[i] = pid;
+	}
+	for (i = 0; i < nworkers; i++) {
+		int st = 0;
+
+		if (pids[i] > 0 && waitpid(pids[i], &st, 0) == pids[i] &&
+		    WIFEXITED(st) && WEXITSTATUS(st) == 0)
+			ok_workers++;
+	}
+
+	buf = mmap(NULL, mem_bytes, PROT_READ | PROT_WRITE,
+		   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (buf == MAP_FAILED) {
+		mem_errs = -1;
+	} else {
+		size_t words = mem_bytes / sizeof(uint32_t), w;
+
+		for (w = 0; w < words; w += 16)
+			buf[w] = (uint32_t)(0xAA55AA55U ^ (uint32_t)w);
+		for (w = 0; w < words; w += 16) {
+			if (buf[w] != (uint32_t)(0xAA55AA55U ^ (uint32_t)w))
+				mem_errs++;
+			buf[w] = (uint32_t)(0x55AA55AAU ^ (uint32_t)w);
+		}
+		for (w = 0; w < words; w += 16) {
+			if (buf[w] != (uint32_t)(0x55AA55AAU ^ (uint32_t)w))
+				mem_errs++;
+		}
+		munmap(buf, mem_bytes);
+	}
+
+	t1 = max_thermal_mc();
+	snprintf(l, sizeof(l),
+		 "stresstest: %s workers=%d/%d mem=64M mem_errs=%d temp_mc=%ld->%ld",
+		 (ok_workers == nworkers && mem_errs == 0) ? "PASS" : "FAIL",
+		 ok_workers, nworkers, mem_errs, t0, t1);
+	rep(l);
+}
+
 int main(void)
 {
 	char udc[64] = "", l[80];
@@ -3212,6 +3319,12 @@ int main(void)
 
 		bt_up();	/* 15-25 s, more if mgmt commands time out */
 		t += time(NULL) - bt_start;
+	}
+	if (cmdline_has("doha.stresstest")) {
+		time_t st_start = time(NULL);
+
+		stress_test();	/* ~12 s: 4-core CPU + 64 MiB DRAM + thermal check */
+		t += time(NULL) - st_start;
 	}
 
 	while (t < HOLD_SECONDS - 15) {
