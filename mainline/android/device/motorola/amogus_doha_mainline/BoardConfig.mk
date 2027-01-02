@@ -132,10 +132,11 @@ BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_SYSTEM_EXTIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_PRODUCTIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := erofs
-# 16 KiB pcluster with zstd,6 gives ~35% smaller direct-flash super_system.img
-# while keeping random-read overhead modest on eMMC 5.1.
-BOARD_EROFS_PCLUSTER_SIZE := 16384
-BOARD_EROFS_COMPRESSOR := zstd,6
+# 4 KiB pcluster with lz4hc,12: supported natively by AOSP mkfs.erofs 1.8.3
+# (which is built without libzstd) and eliminates random-read decompression
+# amplification on doha eMMC 5.1 (matching the proven erofs branch tuning).
+BOARD_EROFS_PCLUSTER_SIZE := 4096
+BOARD_EROFS_COMPRESSOR := lz4hc,12
 BOARD_PRODUCTIMAGE_MINIMAL_PARTITION_RESERVED_SIZE := true
 ifneq ($(wildcard vendor/gapps/arm64/arm64-vendor.mk),)
 # GAPPS=1: the Google apps are in the images already
