@@ -333,6 +333,9 @@ do_kernel() {
 	if grep -qx 'CONFIG_CHARGER_QCOM_PMI632=m' "$KOUT/.config"; then
 		run module "${MAKE[@]}" drivers/power/supply/qcom_pmi632_charger.ko
 	fi
+	if grep -qx 'CONFIG_QCOM_DOHA_QSEECOM_DEV=m' "$KOUT/.config"; then
+		run qseecom-module "${MAKE[@]}" drivers/firmware/qcom/qcom_qseecom_dev.ko
+	fi
 	if grep -qx 'CONFIG_QCOM_MOTOROLA_DOHA_CAMERA=m' "$KOUT/.config"; then
 		do_camera
 	fi
