@@ -468,3 +468,7 @@ on boot
     write /dev/cpuctl/background/cpu.shares 128
     write /dev/cpuctl/dex2oat/cpu.shares 128
     write /dev/cpuctl/system-background/cpu.shares 512
+    # Relax reverse-path filtering so Android 17 Wi-Fi hotspot / USB tethering
+    # software NAT/DHCP isn't dropped on mainline (no vendor.ipacm).
+    write /proc/sys/net/ipv4/conf/all/rp_filter 0
+    write /proc/sys/net/ipv4/conf/default/rp_filter 0

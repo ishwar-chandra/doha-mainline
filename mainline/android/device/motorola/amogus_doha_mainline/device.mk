@@ -763,6 +763,8 @@ DOHA_NFC_CONF_SRC := vendor/motorola/amogus_doha/proprietary/vendor/etc
 PRODUCT_PACKAGES += \
     android.hardware.nfc-service.nxp \
     Tag
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.vendor.nfc.recovery=true
 PRODUCT_COPY_FILES += \
     $(DOHA_NFC_CONF_SRC)/libnfc-nci.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nci.conf \
     $(DOHA_NFC_CONF_SRC)/libnfc-nxp.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nxp.conf \
