@@ -14,7 +14,6 @@ $(call inherit-product, device/motorola/amogus_doha_mainline/device.mk)
 $(call inherit-product, vendor/lineage/config/common_full_phone.mk)
 
 TARGET_BOOT_ANIMATION_RES := 1080
-TARGET_SUPPORTS_QUICK_TAP := false
 
 PRODUCT_NAME := lineage_amogus_doha_mainline
 PRODUCT_DEVICE := amogus_doha_mainline

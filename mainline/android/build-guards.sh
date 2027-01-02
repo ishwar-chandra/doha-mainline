@@ -11,12 +11,10 @@ refuse() { echo "${GUARD_NAME:-android/build.sh}: refusing: $*" >&2; exit 2; }
 # answer, the answer is "no".
 check_idle() {
 	local names busy
-	if [ "${DOHA_NO_DOCKER:-0}" != 1 ]; then
-		names=$(docker ps --format '{{.Names}}' 2>&1) ||
-			refuse "docker ps failed (daemon down?), so a running build can't be ruled out: $names"
-		busy=$(printf '%s\n' "$names" | grep -E -- '-build$' || true)
-		[ -z "$busy" ] || refuse "build container still running: $(echo $busy)"
-	fi
+	names=$(docker ps --format '{{.Names}}' 2>&1) ||
+		refuse "docker ps failed (daemon down?), so a running build can't be ruled out: $names"
+	busy=$(printf '%s\n' "$names" | grep -E -- '-build$' || true)
+	[ -z "$busy" ] || refuse "build container still running: $(echo $busy)"
 	local rc=0 procs
 	# bracketed first letters: the pattern doesn't match this pgrep itself
 	procs=$(pgrep -fl '[s]oong_ui|[r]epo sync|(^|/)[n]inja( |$)') || rc=$?
@@ -25,6 +23,19 @@ check_idle() {
 	1) ;;
 	*) refuse "pgrep failed (rc $rc), so a host build can't be ruled out" ;;
 	esac
+}
+
+# The kernel command line for kernel.mk, from the text of cmdline-doha.txt
+# ($1). A build without ADB_KEY is for daily use and shows no kernel text on
+# the display, at boot or while charging switched off (#1051): console=null
+# keeps the log off the screen, the other argument hides the blinking cursor.
+# ramoops still gets every line, as pstore registers its console whatever
+# console= says and ignore_loglevel stays. The screen font goes: nothing is
+# written, and the whole line has to fit in 511 bytes.
+image_cmdline() {
+	[ -z "${ADB_KEY:-}" ] || { printf '%s\n' "$1"; return; }
+	case " $1 " in *" fbcon=font:TER16x32 "*) ;; *) die "no fbcon=font:TER16x32 in cmdline-doha.txt to replace (image_cmdline)" ;; esac
+	printf '%s\n' "${1/fbcon=font:TER16x32/console=null vt.global_cursor_default=0}"
 }
 
 # df's free space in GiB of the filesystem holding $1 (or its nearest
