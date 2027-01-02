@@ -354,6 +354,11 @@ CONFIG_NF_SOCKET_IPV6=y
 # charge_on_boot=0 (docs/mainline/PMI632-CHARGER.md).
 CONFIG_CHARGER_QCOM_PMI632=y
 CONFIG_CHARGER_QCOM_PMI632_CONTROL_DEFAULT=y
+# Safe 1.5 A 5 V wall charging (patch 0275/0278/0308): DCP/Type-C/OCP only,
+# PC/SDP/CDP stays 500 mA, HVDCP off, 15-45 C bat / <60 C chg, AICL on,
+# 4.2 V float until on-device termination is verified. Disable at runtime via
+# /sys/module/qcom_pmi632_charger/parameters/wall_charge or wall_charge=0.
+CONFIG_CHARGER_QCOM_PMI632_WALL_CHARGE_DEFAULT=y
 
 # NFC (#235): Android's NXP HAL needs the raw NCI device /dev/nq-nci
 # (patch 0214), not the kernel NCI core. Both drivers would bind the PN553

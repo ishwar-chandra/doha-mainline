@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ishwar Chandra <ishwar.chandra@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 06:00:00 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: add Kconfig default for
+ wall_charge
+
+The boot image command line is nearly full (503 of 511 bytes), so
+qcom_pmi632_charger.wall_charge=1 cannot be passed on cmdline in Android
+builds. Mirror CONFIG_CHARGER_QCOM_PMI632_CONTROL_DEFAULT with a new
+option CONFIG_CHARGER_QCOM_PMI632_WALL_CHARGE_DEFAULT (default n) so
+Android builds can enable safe 1.5 A 5 V wall charging by default while
+RAM-boot test-init kernels remain at 500 mA.
+
+All 0275/0278 safety guards remain unchanged: PC/SDP/CDP ports stay at
+500 mA, HVDCP stays disabled (5 V only), AICL and VBUS sag/dropout
+protection stay active, battery current drops to 500 mA outside 15-45 C
+or when the charger exceeds 60 C, float voltage remains 4.2 V, and
+qcom_pmi632_charger.wall_charge=0 (cmdline or sysfs) still drops back to
+500 mA immediately.
+---
+ drivers/power/supply/Kconfig               | 12 ++++++++++++
+ drivers/power/supply/qcom_pmi632_charger.c |  4 ++--
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 1733b59f0..4a9c7d2b1 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1209,6 +1209,18 @@ config CHARGER_QCOM_PMI632_CONTROL_DEFAULT
+ 	  driver report only, and "off" in charge_control stops charging
+ 	  at run time. If unsure, say N.
+ 
++config CHARGER_QCOM_PMI632_WALL_CHARGE_DEFAULT
++	bool "PMI632: allow 1.5 A wall charging by default"
++	depends on CHARGER_QCOM_PMI632
++	help
++	  Makes qcom_pmi632_charger.wall_charge default to 1, allowing up
++	  to 1.5 A at 5 V from a verified wall charger (DCP, Type-C 1.5/3 A,
++	  or OCP C-to-C) within the 15-45 C battery zone and below 60 C
++	  charger temperature, with AICL and VBUS-sag fallback to 500 mA.
++	  PC/SDP/CDP ports remain capped at 500 mA and float voltage stays
++	  at 4.2 V. Can still be disabled at boot or run time via
++	  qcom_pmi632_charger.wall_charge=0. If unsure, say N.
++
+ config FUEL_GAUGE_MM8013
+ 	tristate "Mitsumi MM8013 fuel gauge driver"
+ 	depends on I2C
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 111111111..222222222 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -518,9 +518,9 @@ MODULE_PARM_DESC(charge_on_boot, "With allow_control, switch charging on at prob
+  * at most 500 mA, also if constant_charge_current asks for more (it used to
+  * accept up to 1 A), and constant_charge_current_max reads 1.5 A.
+  */
+-static bool wall_charge;
++static bool wall_charge = IS_ENABLED(CONFIG_CHARGER_QCOM_PMI632_WALL_CHARGE_DEFAULT);
+ module_param(wall_charge, bool, 0644);
+-MODULE_PARM_DESC(wall_charge, "Take up to 1.5 A from a wall charger instead of 500 mA (default: no)");
++MODULE_PARM_DESC(wall_charge, "Take up to 1.5 A from a wall charger instead of 500 mA (default: CONFIG_CHARGER_QCOM_PMI632_WALL_CHARGE_DEFAULT)");
+ 
+ enum pmi632_source {
+ 	SRC_NONE,	/* no VBUS */
+-- 
+2.47.2
