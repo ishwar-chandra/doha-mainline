@@ -281,7 +281,33 @@ do_selftest() {
 	[ $fail = 0 ] && echo "selftest: all passed" || { echo "selftest: $fail FAILED"; exit 1; }
 }
 
+prepare_private_camera_regs() {
+	local cam_regs_dir="${PRIVATE_CAMERA_REGS_DIR:-}"
+	if [ -z "$cam_regs_dir" ] && [ -n "${CAMERA_BLOBS_DIR:-}" ]; then
+		cam_regs_dir="$KOUT/private-camera-regs"
+		mkdir -p "$cam_regs_dir"
+		python3 "$HERE/camera/extract_camera_regs.py" --blobs-dir "$CAMERA_BLOBS_DIR" --out-dir "$cam_regs_dir"
+	fi
+	[ -n "$cam_regs_dir" ] && [ -d "$cam_regs_dir" ] || return 0
+	local frag="$KOUT/config-private-camera.fragment"
+	mkdir -p "$KOUT"
+	: > "$frag"
+	if [ -f "$cam_regs_dir/s5k2x5-regs.h" ]; then
+		cp "$cam_regs_dir/s5k2x5-regs.h" "$KSRC/drivers/media/i2c/s5k2x5-regs.h"
+		echo "CONFIG_VIDEO_S5K2X5=m" >> "$frag"
+	fi
+	if [ -f "$cam_regs_dir/s5kgm1-regs.h" ]; then
+		cp "$cam_regs_dir/s5kgm1-regs.h" "$KSRC/drivers/media/i2c/s5kgm1-regs.h"
+		echo "CONFIG_VIDEO_S5KGM1=m" >> "$frag"
+	fi
+	if [ -s "$frag" ]; then
+		FRAGMENTS+=("$frag")
+		echo "ok: enabled local-only camera sensor headers ($frag)"
+	fi
+}
+
 do_config() {
+	prepare_private_camera_regs
 	run defconfig "${MAKE[@]}" defconfig
 	run merge env -C "$KOUT" "$KSRC/scripts/kconfig/merge_config.sh" -m \
 		-O "$KOUT" "$KOUT/.config" "${FRAGMENTS[@]}"
@@ -319,6 +345,8 @@ do_kernel() {
 do_camera() {
 	local m mods out=$KOUT/doha-camera-modules
 	mapfile -t mods < <(grep -v '^#' "$HERE/camera/modules.txt")
+	grep -qx 'CONFIG_VIDEO_S5K2X5=m' "$KOUT/.config" && mods+=("drivers/media/i2c/s5k2x5.ko")
+	grep -qx 'CONFIG_VIDEO_S5KGM1=m' "$KOUT/.config" && mods+=("drivers/media/i2c/s5kgm1.ko")
 	run camera-modules "${MAKE[@]}" "${mods[@]}"
 	doha_warnings "$LOGDIR/camera-modules.log"
 	rm -rf "$out"
