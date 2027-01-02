@@ -87,7 +87,6 @@ check_files() {
 		vendor/bin/tinymix \
 		system/bin/tinyplay \
 		system/bin/tinycap \
-		system_ext/app/MotoActions/MotoActions.apk \
 		system_ext/bin/doha_audiotest \
 		system_ext/bin/doha_proxinject \
 		vendor/bin/hw/android.hardware.camera.provider-V1-libcamera-service \

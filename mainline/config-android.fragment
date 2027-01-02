@@ -43,7 +43,6 @@ CONFIG_BLK_INLINE_ENCRYPTION_FALLBACK=y
 # Hardware inline crypto readiness for SM6125 sdhc_1 (qcom-ice); inert until
 # an ICE DT node is verified in RAM-only boot.
 CONFIG_MMC_CRYPTO=y
-CONFIG_QCOM_ICE=y
 
 # --- Filesystems the fstab mounts
 CONFIG_EROFS_FS=y

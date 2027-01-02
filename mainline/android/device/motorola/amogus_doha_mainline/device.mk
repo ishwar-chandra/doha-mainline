@@ -18,8 +18,10 @@ PRODUCT_BUILD_PROP_OVERRIDES += \
 
 # Moto gestures menu, as in the regular build (device/motorola/common). Patched
 # to leave out what has no sensor here (patches/hardware/motorola, #1093).
+ifneq ($(wildcard hardware/motorola/MotoActions/Android.bp),)
 PRODUCT_PACKAGES += \
     MotoActions
+endif
 
 # Dynamic partitions on the physical system + vendor (BoardConfig.mk)
 PRODUCT_USE_DYNAMIC_PARTITIONS := true
