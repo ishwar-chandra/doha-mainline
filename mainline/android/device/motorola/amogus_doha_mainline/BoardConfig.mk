@@ -17,6 +17,17 @@ TARGET_CPU_ABI := arm64-v8a
 TARGET_CPU_VARIANT := cortex-a73
 TARGET_CPU_VARIANT_RUNTIME := cortex-a73
 
+# Optional 32-bit ARM app support (Sprint 4A, DOHA_32BIT=1; requires 32-bit Mesa
+# prebuilts in vendor/lib/egl and vendor/lib/hw). Matches 4.14 erofs variants.
+ifeq ($(DOHA_32BIT),1)
+TARGET_2ND_ARCH := arm
+TARGET_2ND_ARCH_VARIANT := armv8-a
+TARGET_2ND_CPU_ABI := armeabi-v7a
+TARGET_2ND_CPU_ABI2 := armeabi
+TARGET_2ND_CPU_VARIANT := generic
+TARGET_2ND_CPU_VARIANT_RUNTIME := cortex-a53
+endif
+
 TARGET_BOARD_PLATFORM := sm6125
 TARGET_BOOTLOADER_BOARD_NAME := doha
 TARGET_NO_BOOTLOADER := true

@@ -823,6 +823,23 @@ PRODUCT_VENDOR_PROPERTIES += \
 # the APEX variant; the plain one needs no vendor APEX. No Widevine: it
 # is closed source and needs a licence.
 PRODUCT_PACKAGES += android.hardware.drm-service.clearkey
+
+# Optional Widevine L3 AIDL hook (Sprint 4B, DOHA_WIDEVINE=1): includes
+# user-staged 64-bit ARM64 Widevine AIDL blobs (android.hardware.drm-service.widevine
+# + libwvaidl.so) when present; default clean-room builds ship ClearKey only.
+ifeq ($(DOHA_WIDEVINE),1)
+$(call inherit-product-if-exists, vendor/motorola/amogus_doha_mainline-widevine/widevine.mk)
+endif
+
+# Optional VoWiFi / IWLAN hook (Sprint 4C, DOHA_VOWIFI=1): pairs AOSP Iwlan
+# with kernel XFRM/IPsec (already enabled in config-android.fragment) and
+# erofs's wfc_avail_ovr property for carrier Wi-Fi calling bring-up.
+ifeq ($(DOHA_VOWIFI),1)
+PRODUCT_PACKAGES += Iwlan
+PRODUCT_PRODUCT_PROPERTIES += \
+    persist.dbg.wfc_avail_ovr=1 \
+    ro.telephony.iwlan_operation_mode=default
+endif
 # The front camera's sensor doesn't start without Samsung's code for it, which
 # the driver loads from /vendor/firmware/s5k2x5.bin at the first picture. The
 # regular build has that code inside its camera library; build.sh sync takes it

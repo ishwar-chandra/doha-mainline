@@ -30,6 +30,9 @@ CONFIG_ANDROID_BINDER_IPC_RUST=y
 # the binderfs mount ("binder" fs type) is built by the same option; there is no ANDROID_BINDERFS
 CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"
 
+# AArch32 EL0 support for optional 32-bit Android apps (DOHA_32BIT=1).
+CONFIG_COMPAT=y
+
 # --- Block, device-mapper, first-stage mount (dm-linear is part of dm-mod now)
 CONFIG_BLK_DEV_DM=y
 CONFIG_DM_INIT=y
