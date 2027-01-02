@@ -474,7 +474,11 @@ mkimg() { # dir, cmdline, output
 }
 
 case ${1:-all} in
-kernel|camera|panels|headers) stamp_check || exit 1 ;;
+kernel|camera|panels|headers)
+	if { [ -n "${PRIVATE_CAMERA_REGS_DIR:-}" ] || [ -n "${CAMERA_BLOBS_DIR:-}" ]; } && [ -s "$KOUT/config-private-camera.fragment" ]; then
+		FRAGMENTS+=("$KOUT/config-private-camera.fragment")
+	fi
+	stamp_check || exit 1 ;;
 esac
 
 case ${1:-all} in
