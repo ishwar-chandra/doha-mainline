@@ -11,10 +11,12 @@ refuse() { echo "${GUARD_NAME:-android/build.sh}: refusing: $*" >&2; exit 2; }
 # answer, the answer is "no".
 check_idle() {
 	local names busy
-	names=$(docker ps --format '{{.Names}}' 2>&1) ||
-		refuse "docker ps failed (daemon down?), so a running build can't be ruled out: $names"
-	busy=$(printf '%s\n' "$names" | grep -E -- '-build$' || true)
-	[ -z "$busy" ] || refuse "build container still running: $(echo $busy)"
+	if [ "${DOHA_NO_DOCKER:-0}" != 1 ]; then
+		names=$(docker ps --format '{{.Names}}' 2>&1) ||
+			refuse "docker ps failed (daemon down?), so a running build can't be ruled out: $names"
+		busy=$(printf '%s\n' "$names" | grep -E -- '-build$' || true)
+		[ -z "$busy" ] || refuse "build container still running: $(echo $busy)"
+	fi
 	local rc=0 procs
 	# bracketed first letters: the pattern doesn't match this pgrep itself
 	procs=$(pgrep -fl '[s]oong_ui|[r]epo sync|(^|/)[n]inja( |$)') || rc=$?

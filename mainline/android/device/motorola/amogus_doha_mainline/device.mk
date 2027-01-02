@@ -670,9 +670,10 @@ PRODUCT_PRODUCT_PROPERTIES += \
 # stays off by default.
 # persist.* values stored in /data/property (setprop) override these
 # defaults; init only loads the build.prop value when nothing is stored.
+DOHA_IMS_PLMN ?= 405871
 PRODUCT_VENDOR_PROPERTIES += \
     persist.vendor.radio.open.ims=1 \
-    persist.vendor.radio.open.ims_plmn=20499,20497,20498
+    persist.vendor.radio.open.ims_plmn=$(DOHA_IMS_PLMN)
 # VoLTE on operator B's network (#240): the modem has no carrier profile (MBN)
 # for it and falls back to a generic one with IMS off. mbn_fallback then selects
 # CARRIER_B over QMI PDC, as in our LineageOS build (#61): only for SIMs in its
@@ -804,7 +805,8 @@ PRODUCT_PACKAGES += \
     doha-camera-features.xml
 PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.camera=libcamera \
-    persist.vendor.doha.camera=1
+    persist.vendor.doha.camera=1 \
+    persist.vendor.doha.camera.gpu_isp=1
 
 # Deep sleep on by default (#232, #252): init.doha.rc writes the gates at
 # boot completion. "setprop persist.vendor.doha.deepsleep 0" (root) writes

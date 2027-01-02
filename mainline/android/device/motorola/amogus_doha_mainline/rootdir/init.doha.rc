@@ -410,6 +410,13 @@ on post-fs-data
 # `install-slotb.sh return --go`.
 # vendor.doha.slotb_mark: armed (gates passed), linked, done; a number is
 # the timer's seconds (timer image: no link, no mark); unset on slot _a.
+# Dual-SIM (DSDS): mirror bootloader ro.boot.dualsim into vendor_radio_open_prop
+# (radio-hal-open cannot read default_prop under SELinux enforcing) and enable
+# Telephony DSDS mode now that /slot2 AIDL services are registered.
+on early-init && property:ro.boot.dualsim=true
+    setprop persist.radio.multisim.config dsds
+    setprop vendor.radio.open.dualsim true
+
 on early-init && property:ro.boot.slot_suffix=_b
     setprop vendor.doha.slotb_mark ${ro.boot.doha.timeout:-armed}
 
