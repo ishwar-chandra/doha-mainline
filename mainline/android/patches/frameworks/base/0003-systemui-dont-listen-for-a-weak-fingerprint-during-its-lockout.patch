@@ -1,6 +1,6 @@
 --- a/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java
 +++ b/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java
-@@ -1157,7 +1157,10 @@
+@@ -1185,7 +1185,10 @@
          final boolean changed = (mFingerprintLockedOut != wasLockout)
                  || (mFingerprintLockedOutPermanent != wasLockoutPermanent);
  
@@ -12,7 +12,7 @@
              // TODO(b/194825098): update the reset signal(s)
              // A successful unlock will trigger a lockout reset, but there is no guarantee
              // that the events will arrive in a particular order. Add a delay here in case
-@@ -3150,9 +3153,19 @@
+@@ -3204,10 +3207,20 @@
                  || !mFingerprintInteractiveToAuthProvider.isEnabled(user)
                  || (isDeviceInteractive() && !mGoingToSleep);
  
@@ -27,8 +27,9 @@
 +
          boolean shouldListen = shouldListenKeyguardState && shouldListenUserState
                  && shouldListenBouncerState && shouldListenUdfpsState && !mBiometricPromptShowing
--                && shouldListenSecureLockDeviceState && shouldListenFpsState;
-+                && shouldListenSecureLockDeviceState && shouldListenFpsState
+                 && shouldListenSecureLockDeviceState && shouldListenFpsState && !mIsDeviceInPocket
+-                && (!mGoingToSleep || !isUdfps);
++                && (!mGoingToSleep || !isUdfps)
 +                && shouldListenLockoutState;
          logListenerModelData(
                  new KeyguardFingerprintListenModel(
