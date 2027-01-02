@@ -67,10 +67,12 @@ PRODUCT_PACKAGES += \
     fastbootd
 
 # fstab: in the ramdisk for first-stage mount, and in /vendor for the
-# rest (mount_all in init.doha.rc).
+# rest (mount_all in init.doha.rc). Set DOHA_FBE=sw to select software FBE
+# (fileencryption=aes-256-xts:aes-256-cts:v2); requires formatting /data.
+DOHA_FSTAB_SRC := $(if $(filter sw,$(DOHA_FBE)),fstab.doha.fbe,fstab.doha)
 PRODUCT_COPY_FILES += \
-    $(LOCAL_PATH)/rootdir/fstab.doha:$(DOHA_RAMDISK)/first_stage_ramdisk/fstab.doha \
-    $(LOCAL_PATH)/rootdir/fstab.doha:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.doha
+    $(LOCAL_PATH)/rootdir/$(DOHA_FSTAB_SRC):$(DOHA_RAMDISK)/first_stage_ramdisk/fstab.doha \
+    $(LOCAL_PATH)/rootdir/$(DOHA_FSTAB_SRC):$(TARGET_COPY_OUT_VENDOR)/etc/fstab.doha
 
 # Uncompressed APEXes. Android 17's apexd mounts every APEX in the
 # bootstrap step when init runs with one mount namespace

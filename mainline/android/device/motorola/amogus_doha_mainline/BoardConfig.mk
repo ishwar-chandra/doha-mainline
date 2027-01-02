@@ -141,7 +141,7 @@ BOARD_USES_METADATA_PARTITION := true
 # starts Android from its first_stage_ramdisk/ unless the bootloader says
 # androidboot.mode=recovery (patches/system/core/0003). docs/mainline/RECOVERY.md
 BOARD_USES_RECOVERY_AS_BOOT := true
-TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/rootdir/fstab.doha
+TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/rootdir/$(if $(filter sw,$(DOHA_FBE)),fstab.doha.fbe,fstab.doha)
 # Below the camera notch, as in the 4.14 build
 TARGET_RECOVERY_UI_MARGIN_HEIGHT := 80
 TARGET_RECOVERY_UI_BRIGHTNESS_FILE := /sys/class/backlight/5e94000.dsi.0/brightness
