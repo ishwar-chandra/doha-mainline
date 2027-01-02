@@ -112,6 +112,7 @@ def extract_s5k2x5(so_path: pathlib.Path, out_path: pathlib.Path) -> tuple[int, 
     mode_entries = _find_mode_table(data, 2880, 2160)
     hts = next(v for a, v, _ in mode_entries if a == 0x0342)
     vts = next(v for a, v, _ in mode_entries if a == 0x0340)
+    exp_default = next((v for a, v, _ in mode_entries if a == 0x0202), min(1000, max(8, vts - 8)))
 
     content = f"""/* SPDX-License-Identifier: GPL-2.0-only */
 /*
@@ -126,6 +127,7 @@ def extract_s5k2x5(so_path: pathlib.Path, out_path: pathlib.Path) -> tuple[int, 
 #define S5K2X5_DELAY_MS\t\t0xffff
 #define S5K2X5_HTS\t\t{hts}
 #define S5K2X5_VTS\t\t{vts}
+#define S5K2X5_EXPOSURE_DEFAULT\t{exp_default}
 
 struct s5k2x5_reg {{
 \tu16 addr;
