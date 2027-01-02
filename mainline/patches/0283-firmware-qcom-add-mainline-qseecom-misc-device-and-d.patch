@@ -1,0 +1,945 @@
+From 139403ad735faa7e4dfe8bfcc8301211a065f84f Mon Sep 17 00:00:00 2001
+From: Ishwar Chandra <ishwar-chandra@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 02:15:20 +0000
+Subject: [PATCH] firmware: qcom: add mainline /dev/qseecom and qseecom
+ dma-heap for doha
+
+Expose the legacy QSEECOM SCM calls added in patch 0051 to userspace on
+Motorola Moto G8 Plus (doha, SM6125) via a clean, isolated kernel module
+(CONFIG_QCOM_DOHA_QSEECOM_DEV=m):
+
+- /dev/dma_heap/qseecom: a write-combined dma-buf heap backed by a
+  gen_pool over the <4 GiB qseecom_mem reserved-memory carveout at
+  0x5e400000, supporting DMA_HEAP_IOCTL_ALLOC, mmap() with
+  pgprot_writecombine(), and DMA_BUF_IOCTL_SYNC barriers.
+- /dev/qseecom: a misc char device implementing the LP64 msm-4.14 ioctl
+  ABI (GET_QSEOS_VERSION, APP_LOADED_QUERY, LOAD_EXTERNAL_ELF,
+  UNLOAD_EXTERNAL_ELF, LOAD_APP, SET_MEM_PARAM, SEND_CMD,
+  SEND_MODFD_CMD, UNLOAD_APP) directly on top of qcom_scm_qseecom_*(),
+  including 32-bit modfd physical address patching, 32-byte whitelist
+  table construction, and per-TA reference counting with cleanup on fd
+  close.
+
+Pairs with qcom-open-daemons' fpc-probe --dma-heap qseecom --cmnlib cmnlib.
+Built as a module (=m) so boot stability is unaffected until loaded.
+---
+ drivers/firmware/qcom/Kconfig            |  13 +
+ drivers/firmware/qcom/Makefile           |   1 +
+ drivers/firmware/qcom/qcom_qseecom_dev.c | 872 +++++++++++++++++++++++
+ 3 files changed, 886 insertions(+)
+ create mode 100644 drivers/firmware/qcom/qcom_qseecom_dev.c
+
+diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
+index aa4e3a8..75b0c9d 100644
+--- a/drivers/firmware/qcom/Kconfig
++++ b/drivers/firmware/qcom/Kconfig
+@@ -92,4 +92,17 @@ config QCOM_DOHA_TA_TEST
+ 
+ 	  If unsure, say N.
+ 
++config QCOM_DOHA_QSEECOM_DEV
++	tristate "Motorola doha: mainline /dev/qseecom and qseecom dma-heap"
++	depends on QCOM_QSEECOM && DMABUF_HEAPS
++	select GENERIC_ALLOCATOR
++	help
++	  Out-of-tree mainline /dev/qseecom misc device and /dev/dma_heap/qseecom
++	  carveout allocator for the Motorola Moto G8 Plus (doha, SM6125).
++	  Bridges userspace QSEECOM clients (such as qcom-open-daemons) to the
++	  legacy QSEECOM SCM calls over the <4 GiB qseecom_mem carveout.
++
++	  Build as a module (M) so it does not affect boot stability until
++	  explicitly loaded. If unsure, say N.
++
+ endmenu
+diff --git a/drivers/firmware/qcom/Makefile b/drivers/firmware/qcom/Makefile
+index 208ec75..4b1e6bd 100644
+--- a/drivers/firmware/qcom/Makefile
++++ b/drivers/firmware/qcom/Makefile
+@@ -11,5 +11,6 @@ obj-$(CONFIG_QCOM_TZMEM)	+= qcom_tzmem.o
+ obj-$(CONFIG_QCOM_QSEECOM)	+= qcom_qseecom.o
+ obj-$(CONFIG_QCOM_QSEECOM_UEFISECAPP) += qcom_qseecom_uefisecapp.o
+ obj-$(CONFIG_QCOM_DOHA_TA_TEST) += doha_ta_test.o
++obj-$(CONFIG_QCOM_DOHA_QSEECOM_DEV) += qcom_qseecom_dev.o
+ obj-$(CONFIG_QCOM_PAS)		+= qcom_pas.o
+ obj-$(CONFIG_QCOM_PAS_TEE)	+= qcom_pas_tee.o
+diff --git a/drivers/firmware/qcom/qcom_qseecom_dev.c b/drivers/firmware/qcom/qcom_qseecom_dev.c
+new file mode 100644
+index 0000000..74e2386
+--- /dev/null
++++ b/drivers/firmware/qcom/qcom_qseecom_dev.c
+@@ -0,0 +1,872 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Mainline /dev/qseecom misc device and qseecom dma-heap for Motorola
++ * Moto G8 Plus (doha, SM6125).
++ *
++ * Bridges userspace QSEECOM clients (such as qcom-open-daemons' fpc-probe
++ * and future fingerprint HAL) to the legacy QSEECOM SCM calls added in
++ * drivers/firmware/qcom/qcom_scm.c:
++ *  - exposes /dev/dma_heap/qseecom backed by the <4 GiB write-combined
++ *    qseecom_mem reserved-memory carveout at 0x5e400000,
++ *  - exposes /dev/qseecom implementing the LP64 msm-4.14 ioctl ABI
++ *    (version, app_loaded_query, load_external_elf, unload_external_elf,
++ *    load_app, set_mem_param, send_cmd, send_modfd_cmd, unload_app).
++ *
++ * Built as a module (CONFIG_QCOM_DOHA_QSEECOM_DEV=m) so it never touches
++ * boot stability until explicitly loaded. Because upstream dma-heap has
++ * no unregister helper, the module intentionally omits module_exit().
++ */
++
++#define pr_fmt(fmt) "qcom_qseecom_dev: " fmt
++
++#include <linux/bitops.h>
++#include <linux/build_bug.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#include <linux/err.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/fs.h>
++#include <linux/genalloc.h>
++#include <linux/io.h>
++#include <linux/ioctl.h>
++#include <linux/limits.h>
++#include <linux/list.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#define QSEECOM_IOC_MAGIC		0x97
++#define QSEECOM_MAX_ION_FD		4
++#define QSEECOM_MAX_APP_NAME_SIZE	64
++#define QSEECOM_WHITELIST_LEN		32	/* 4 x {index_and_flags, size} */
++#define QSEOS_VERSION_14		0x14
++
++struct qseecom_send_cmd_req {
++	void __user *cmd_req_buf;
++	unsigned int cmd_req_len;
++	void __user *resp_buf;
++	unsigned int resp_len;
++};
++
++struct qseecom_ion_fd_info {
++	__s32 fd;
++	__u32 cmd_buf_offset;
++};
++
++struct qseecom_send_modfd_cmd_req {
++	void __user *cmd_req_buf;
++	unsigned int cmd_req_len;
++	void __user *resp_buf;
++	unsigned int resp_len;
++	struct qseecom_ion_fd_info ifd_data[QSEECOM_MAX_ION_FD];
++};
++
++struct qseecom_load_img_req {
++	__u32 mdt_len;
++	__u32 img_len;
++	__s32 ifd_data_fd;
++	char img_name[QSEECOM_MAX_APP_NAME_SIZE];
++	__u32 app_arch;
++	__u32 app_id;
++};
++
++struct qseecom_set_sb_mem_param_req {
++	__s32 ifd_data_fd;
++	void __user *virt_sb_base;
++	__u32 sb_len;
++};
++
++struct qseecom_qseos_version_req {
++	unsigned int qseos_version;
++};
++
++struct qseecom_qseos_app_load_query {
++	char app_name[QSEECOM_MAX_APP_NAME_SIZE];
++	__u32 app_id;
++	__u32 app_arch;
++};
++
++#define QSEECOM_IOCTL_SEND_CMD_REQ \
++	_IOWR(QSEECOM_IOC_MAGIC, 3, struct qseecom_send_cmd_req)
++#define QSEECOM_IOCTL_SEND_MODFD_CMD_REQ \
++	_IOWR(QSEECOM_IOC_MAGIC, 4, struct qseecom_send_modfd_cmd_req)
++#define QSEECOM_IOCTL_LOAD_APP_REQ \
++	_IOWR(QSEECOM_IOC_MAGIC, 7, struct qseecom_load_img_req)
++#define QSEECOM_IOCTL_SET_MEM_PARAM_REQ \
++	_IOWR(QSEECOM_IOC_MAGIC, 8, struct qseecom_set_sb_mem_param_req)
++#define QSEECOM_IOCTL_UNLOAD_APP_REQ \
++	_IO(QSEECOM_IOC_MAGIC, 9)
++#define QSEECOM_IOCTL_GET_QSEOS_VERSION_REQ \
++	_IOWR(QSEECOM_IOC_MAGIC, 10, struct qseecom_qseos_version_req)
++#define QSEECOM_IOCTL_LOAD_EXTERNAL_ELF_REQ \
++	_IOWR(QSEECOM_IOC_MAGIC, 13, struct qseecom_load_img_req)
++#define QSEECOM_IOCTL_UNLOAD_EXTERNAL_ELF_REQ \
++	_IO(QSEECOM_IOC_MAGIC, 14)
++#define QSEECOM_IOCTL_APP_LOADED_QUERY_REQ \
++	_IOWR(QSEECOM_IOC_MAGIC, 15, struct qseecom_qseos_app_load_query)
++
++struct qseecom_buf {
++	void *vaddr;
++	phys_addr_t paddr;
++	size_t size;
++};
++
++struct qseecom_loaded_app {
++	struct list_head list;
++	u32 app_id;
++	unsigned int users;
++};
++
++struct qseecom_client {
++	struct mutex lock;
++	bool app_bound;
++	u32 app_id;
++	struct dma_buf *sb_dmabuf;
++	struct qseecom_buf *sb_buf;
++	unsigned long virt_sb_base;
++	size_t sb_len;
++};
++
++struct qseecom_dev_state {
++	struct gen_pool *pool;
++	void *carveout_va;
++	phys_addr_t carveout_pa;
++	size_t carveout_size;
++	void *table_va;
++	phys_addr_t table_pa;
++	struct dma_heap *heap;
++	struct mutex scm_lock;
++	struct list_head loaded_apps;
++	bool cmnlib_loaded;
++};
++
++static struct qseecom_dev_state qseecom_state;
++
++/* ---------- qseecom_mem dma-buf exporter ---------- */
++
++static struct sg_table *qseecom_dmabuf_map(struct dma_buf_attachment *attach,
++					   enum dma_data_direction dir)
++{
++	return ERR_PTR(-EOPNOTSUPP);
++}
++
++static void qseecom_dmabuf_unmap(struct dma_buf_attachment *attach,
++				 struct sg_table *sgt,
++				 enum dma_data_direction dir)
++{
++}
++
++static int qseecom_dmabuf_begin_cpu_access(struct dma_buf *dmabuf,
++					   enum dma_data_direction dir)
++{
++	rmb();
++	return 0;
++}
++
++static int qseecom_dmabuf_end_cpu_access(struct dma_buf *dmabuf,
++					 enum dma_data_direction dir)
++{
++	wmb();
++	return 0;
++}
++
++static int qseecom_dmabuf_mmap(struct dma_buf *dmabuf,
++			       struct vm_area_struct *vma)
++{
++	struct qseecom_buf *buf = dmabuf->priv;
++	unsigned long size = vma->vm_end - vma->vm_start;
++
++	if (!(vma->vm_flags & (VM_SHARED | VM_MAYSHARE)))
++		return -EINVAL;
++	if (vma->vm_pgoff || size > buf->size)
++		return -EINVAL;
++
++	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
++	return remap_pfn_range(vma, vma->vm_start, buf->paddr >> PAGE_SHIFT,
++			       size, vma->vm_page_prot);
++}
++
++static void qseecom_dmabuf_release(struct dma_buf *dmabuf)
++{
++	struct qseecom_buf *buf = dmabuf->priv;
++
++	if (buf) {
++		gen_pool_free(qseecom_state.pool, (unsigned long)buf->vaddr,
++			      buf->size);
++		kfree(buf);
++	}
++}
++
++static const struct dma_buf_ops qseecom_dmabuf_ops = {
++	.map_dma_buf = qseecom_dmabuf_map,
++	.unmap_dma_buf = qseecom_dmabuf_unmap,
++	.begin_cpu_access = qseecom_dmabuf_begin_cpu_access,
++	.end_cpu_access = qseecom_dmabuf_end_cpu_access,
++	.mmap = qseecom_dmabuf_mmap,
++	.release = qseecom_dmabuf_release,
++};
++
++static struct dma_buf *qseecom_heap_allocate(struct dma_heap *heap,
++					     unsigned long len,
++					     u32 fd_flags,
++					     u64 heap_flags)
++{
++	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
++	struct qseecom_buf *buf;
++	struct dma_buf *dmabuf;
++	unsigned long vaddr;
++	size_t size = PAGE_ALIGN(len);
++
++	if (!size || size > qseecom_state.carveout_size)
++		return ERR_PTR(-EINVAL);
++
++	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
++	if (!buf)
++		return ERR_PTR(-ENOMEM);
++
++	vaddr = gen_pool_alloc(qseecom_state.pool, size);
++	if (!vaddr) {
++		kfree(buf);
++		return ERR_PTR(-ENOMEM);
++	}
++
++	buf->vaddr = (void *)vaddr;
++	buf->paddr = gen_pool_virt_to_phys(qseecom_state.pool, vaddr);
++	buf->size = size;
++
++	memset(buf->vaddr, 0, buf->size);
++	wmb();
++
++	exp_info.exp_name = dma_heap_get_name(heap);
++	exp_info.ops = &qseecom_dmabuf_ops;
++	exp_info.size = buf->size;
++	exp_info.flags = fd_flags;
++	exp_info.priv = buf;
++
++	dmabuf = dma_buf_export(&exp_info);
++	if (IS_ERR(dmabuf)) {
++		gen_pool_free(qseecom_state.pool, vaddr, size);
++		kfree(buf);
++		return dmabuf;
++	}
++
++	return dmabuf;
++}
++
++static const struct dma_heap_ops qseecom_heap_ops = {
++	.allocate = qseecom_heap_allocate,
++};
++
++static struct dma_buf *qseecom_dmabuf_get(int fd, struct qseecom_buf **out)
++{
++	struct dma_buf *dmabuf;
++
++	if (fd < 0)
++		return ERR_PTR(-EINVAL);
++
++	dmabuf = dma_buf_get(fd);
++	if (IS_ERR(dmabuf))
++		return dmabuf;
++
++	if (dmabuf->ops != &qseecom_dmabuf_ops) {
++		dma_buf_put(dmabuf);
++		return ERR_PTR(-EINVAL);
++	}
++
++	*out = dmabuf->priv;
++	return dmabuf;
++}
++
++/* ---------- TA refcounting helpers (caller holds scm_lock) ---------- */
++
++static int qseecom_app_ref_get_locked(u32 app_id)
++{
++	struct qseecom_loaded_app *app;
++
++	list_for_each_entry(app, &qseecom_state.loaded_apps, list) {
++		if (app->app_id == app_id) {
++			app->users++;
++			return 0;
++		}
++	}
++
++	app = kzalloc(sizeof(*app), GFP_KERNEL);
++	if (!app)
++		return -ENOMEM;
++
++	app->app_id = app_id;
++	app->users = 1;
++	list_add(&app->list, &qseecom_state.loaded_apps);
++	return 0;
++}
++
++static int qseecom_app_ref_put_locked(u32 app_id)
++{
++	struct qseecom_loaded_app *app;
++	int ret = 0;
++
++	list_for_each_entry(app, &qseecom_state.loaded_apps, list) {
++		if (app->app_id == app_id) {
++			if (--app->users == 0) {
++				ret = qcom_scm_qseecom_app_unload(app_id);
++				list_del(&app->list);
++				kfree(app);
++			}
++			return ret;
++		}
++	}
++
++	return qcom_scm_qseecom_app_unload(app_id);
++}
++
++/* ---------- /dev/qseecom ioctls ---------- */
++
++static inline void put_le32_unaligned(void *dst, u32 val)
++{
++	__le32 le = cpu_to_le32(val);
++
++	memcpy(dst, &le, sizeof(le));
++}
++
++static int qseecom_ioctl_get_version(void __user *argp)
++{
++	struct qseecom_qseos_version_req req = {
++		.qseos_version = QSEOS_VERSION_14,
++	};
++
++	if (copy_to_user(argp, &req, sizeof(req)))
++		return -EFAULT;
++	return 0;
++}
++
++static int qseecom_ioctl_app_loaded_query(struct qseecom_client *client,
++					  void __user *argp)
++{
++	struct qseecom_qseos_app_load_query req;
++	u32 app_id = 0;
++	int ret;
++
++	if (copy_from_user(&req, argp, sizeof(req)))
++		return -EFAULT;
++	req.app_name[QSEECOM_MAX_APP_NAME_SIZE - 1] = '\0';
++	if (!req.app_name[0])
++		return -EINVAL;
++
++	mutex_lock(&qseecom_state.scm_lock);
++	ret = qcom_scm_qseecom_app_get_id(req.app_name, &app_id);
++	if (ret == -ENOENT) {
++		mutex_unlock(&qseecom_state.scm_lock);
++		return 0;
++	}
++	if (ret) {
++		mutex_unlock(&qseecom_state.scm_lock);
++		return ret;
++	}
++
++	if (!client->app_bound) {
++		ret = qseecom_app_ref_get_locked(app_id);
++		if (ret) {
++			mutex_unlock(&qseecom_state.scm_lock);
++			return ret;
++		}
++		client->app_id = app_id;
++		client->app_bound = true;
++	}
++	mutex_unlock(&qseecom_state.scm_lock);
++
++	req.app_id = app_id;
++	if (copy_to_user(argp, &req, sizeof(req)))
++		return -EFAULT;
++
++	/* Downstream qseecom signals "already loaded" with -EEXIST. */
++	return -EEXIST;
++}
++
++static int qseecom_ioctl_load_external_elf(void __user *argp)
++{
++	struct qseecom_load_img_req req;
++	struct qseecom_buf *buf;
++	struct dma_buf *dmabuf;
++	int ret;
++
++	if (copy_from_user(&req, argp, sizeof(req)))
++		return -EFAULT;
++	if (!req.mdt_len || req.img_len < req.mdt_len)
++		return -EINVAL;
++
++	dmabuf = qseecom_dmabuf_get(req.ifd_data_fd, &buf);
++	if (IS_ERR(dmabuf))
++		return PTR_ERR(dmabuf);
++
++	if (req.img_len > buf->size) {
++		dma_buf_put(dmabuf);
++		return -EINVAL;
++	}
++
++	mutex_lock(&qseecom_state.scm_lock);
++	if (qseecom_state.cmnlib_loaded) {
++		ret = -EEXIST;
++	} else {
++		wmb();
++		ret = qcom_scm_qseecom_lib_load(req.mdt_len, req.img_len,
++						buf->paddr);
++		if (!ret)
++			qseecom_state.cmnlib_loaded = true;
++	}
++	mutex_unlock(&qseecom_state.scm_lock);
++
++	dma_buf_put(dmabuf);
++	return ret;
++}
++
++static int qseecom_ioctl_load_app(struct qseecom_client *client,
++				  void __user *argp)
++{
++	struct qseecom_load_img_req req;
++	struct qseecom_buf *buf;
++	struct dma_buf *dmabuf;
++	u32 app_id = 0;
++	int ret;
++
++	if (client->app_bound)
++		return -EINVAL;
++
++	if (copy_from_user(&req, argp, sizeof(req)))
++		return -EFAULT;
++	req.img_name[QSEECOM_MAX_APP_NAME_SIZE - 1] = '\0';
++	if (!req.mdt_len || req.img_len < req.mdt_len)
++		return -EINVAL;
++
++	dmabuf = qseecom_dmabuf_get(req.ifd_data_fd, &buf);
++	if (IS_ERR(dmabuf))
++		return PTR_ERR(dmabuf);
++
++	if (req.img_len > buf->size) {
++		dma_buf_put(dmabuf);
++		return -EINVAL;
++	}
++
++	mutex_lock(&qseecom_state.scm_lock);
++	if (req.img_name[0] &&
++	    qcom_scm_qseecom_app_get_id(req.img_name, &app_id) == 0) {
++		ret = qseecom_app_ref_get_locked(app_id);
++	} else {
++		wmb();
++		ret = qcom_scm_qseecom_app_load(req.mdt_len, req.img_len,
++						buf->paddr, &app_id);
++		if (!ret) {
++			ret = qseecom_app_ref_get_locked(app_id);
++			if (ret)
++				qcom_scm_qseecom_app_unload(app_id);
++		}
++	}
++	if (!ret) {
++		client->app_id = app_id;
++		client->app_bound = true;
++	}
++	mutex_unlock(&qseecom_state.scm_lock);
++
++	dma_buf_put(dmabuf);
++	if (ret)
++		return ret;
++
++	req.app_id = app_id;
++	if (copy_to_user(argp, &req, sizeof(req)))
++		return -EFAULT;
++
++	return 0;
++}
++
++static int qseecom_ioctl_set_mem_param(struct qseecom_client *client,
++				       void __user *argp)
++{
++	struct qseecom_set_sb_mem_param_req req;
++	struct qseecom_buf *buf;
++	struct dma_buf *dmabuf;
++
++	if (copy_from_user(&req, argp, sizeof(req)))
++		return -EFAULT;
++	if (!req.sb_len || !req.virt_sb_base)
++		return -EINVAL;
++
++	dmabuf = qseecom_dmabuf_get(req.ifd_data_fd, &buf);
++	if (IS_ERR(dmabuf))
++		return PTR_ERR(dmabuf);
++
++	if (req.sb_len > buf->size) {
++		dma_buf_put(dmabuf);
++		return -EINVAL;
++	}
++
++	if (client->sb_dmabuf)
++		dma_buf_put(client->sb_dmabuf);
++
++	client->sb_dmabuf = dmabuf;
++	client->sb_buf = buf;
++	client->virt_sb_base = (unsigned long)req.virt_sb_base;
++	client->sb_len = req.sb_len;
++	return 0;
++}
++
++static int qseecom_validate_cmd_regions(const struct qseecom_client *client,
++					const void __user *req_ptr,
++					u32 req_len,
++					const void __user *resp_ptr,
++					u32 resp_len,
++					size_t *req_off,
++					size_t *resp_off)
++{
++	unsigned long base = client->virt_sb_base;
++	unsigned long rq = (unsigned long)req_ptr;
++	unsigned long rs = (unsigned long)resp_ptr;
++	size_t ro, so;
++
++	if (!client->app_bound || !client->sb_buf)
++		return -EINVAL;
++	if (!req_len || rq < base || rs < base)
++		return -EINVAL;
++
++	ro = rq - base;
++	so = rs - base;
++	if (ro > client->sb_len || req_len > client->sb_len - ro)
++		return -EINVAL;
++	if (so >= client->sb_len || resp_len > client->sb_len - so)
++		return -EINVAL;
++	if ((u64)req_len + (u64)resp_len > client->sb_len)
++		return -EINVAL;
++
++	*req_off = ro;
++	*resp_off = so;
++	return 0;
++}
++
++static int qseecom_ioctl_send_cmd(struct qseecom_client *client,
++				  void __user *argp)
++{
++	struct qseecom_send_cmd_req req;
++	size_t req_off, resp_off;
++	int ret;
++
++	if (copy_from_user(&req, argp, sizeof(req)))
++		return -EFAULT;
++
++	ret = qseecom_validate_cmd_regions(client, req.cmd_req_buf,
++					   req.cmd_req_len, req.resp_buf,
++					   req.resp_len, &req_off, &resp_off);
++	if (ret)
++		return ret;
++
++	mutex_lock(&qseecom_state.scm_lock);
++	wmb();
++	ret = qcom_scm_qseecom_app_send_phys(client->app_id,
++					     client->sb_buf->paddr + req_off,
++					     req.cmd_req_len,
++					     client->sb_buf->paddr + resp_off,
++					     req.resp_len);
++	rmb();
++	mutex_unlock(&qseecom_state.scm_lock);
++	return ret;
++}
++
++static int qseecom_ioctl_send_modfd_cmd(struct qseecom_client *client,
++					void __user *argp)
++{
++	struct qseecom_send_modfd_cmd_req req;
++	struct dma_buf *mod_dmabuf[QSEECOM_MAX_ION_FD] = {};
++	struct qseecom_buf *mod_buf[QSEECOM_MAX_ION_FD] = {};
++	u32 patched_off[QSEECOM_MAX_ION_FD] = {};
++	__le32 table[QSEECOM_MAX_ION_FD * 2] = {};
++	size_t req_off, resp_off;
++	int i, n = 0, ret = 0;
++
++	if (copy_from_user(&req, argp, sizeof(req)))
++		return -EFAULT;
++
++	ret = qseecom_validate_cmd_regions(client, req.cmd_req_buf,
++					   req.cmd_req_len, req.resp_buf,
++					   req.resp_len, &req_off, &resp_off);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < QSEECOM_MAX_ION_FD; i++) {
++		u32 off = req.ifd_data[i].cmd_buf_offset;
++
++		if (req.ifd_data[i].fd <= 0)
++			continue;
++		if (req.cmd_req_len < 4 || off > req.cmd_req_len - 4) {
++			ret = -EINVAL;
++			goto put_mods;
++		}
++		mod_dmabuf[n] = qseecom_dmabuf_get(req.ifd_data[i].fd,
++						   &mod_buf[n]);
++		if (IS_ERR(mod_dmabuf[n])) {
++			ret = PTR_ERR(mod_dmabuf[n]);
++			mod_dmabuf[n] = NULL;
++			goto put_mods;
++		}
++		patched_off[n] = off;
++		table[2 * n] = cpu_to_le32(BIT(31) | off);
++		table[2 * n + 1] = cpu_to_le32(lower_32_bits(mod_buf[n]->size));
++		n++;
++	}
++
++	mutex_lock(&qseecom_state.scm_lock);
++	for (i = 0; i < n; i++) {
++		put_le32_unaligned(client->sb_buf->vaddr + req_off +
++				   patched_off[i],
++				   lower_32_bits(mod_buf[i]->paddr));
++	}
++
++	if (n > 0) {
++		memcpy(qseecom_state.table_va, table, QSEECOM_WHITELIST_LEN);
++		wmb();
++		ret = qcom_scm_qseecom_app_send_whitelist(
++			client->app_id,
++			client->sb_buf->paddr + req_off, req.cmd_req_len,
++			client->sb_buf->paddr + resp_off, req.resp_len,
++			qseecom_state.table_pa, QSEECOM_WHITELIST_LEN);
++	} else {
++		wmb();
++		ret = qcom_scm_qseecom_app_send_phys(
++			client->app_id,
++			client->sb_buf->paddr + req_off, req.cmd_req_len,
++			client->sb_buf->paddr + resp_off, req.resp_len);
++	}
++	rmb();
++
++	for (i = 0; i < n; i++) {
++		put_le32_unaligned(client->sb_buf->vaddr + req_off +
++				   patched_off[i], 0);
++	}
++	wmb();
++	mutex_unlock(&qseecom_state.scm_lock);
++
++put_mods:
++	for (i = 0; i < n; i++)
++		dma_buf_put(mod_dmabuf[i]);
++	return ret;
++}
++
++static int qseecom_ioctl_unload_app(struct qseecom_client *client)
++{
++	int ret;
++
++	if (!client->app_bound)
++		return -EINVAL;
++
++	mutex_lock(&qseecom_state.scm_lock);
++	ret = qseecom_app_ref_put_locked(client->app_id);
++	client->app_bound = false;
++	client->app_id = 0;
++	mutex_unlock(&qseecom_state.scm_lock);
++	return ret;
++}
++
++static long qseecom_unlocked_ioctl(struct file *file, unsigned int cmd,
++				   unsigned long arg)
++{
++	struct qseecom_client *client = file->private_data;
++	void __user *argp = (void __user *)arg;
++	int ret;
++
++	mutex_lock(&client->lock);
++	switch (cmd) {
++	case QSEECOM_IOCTL_GET_QSEOS_VERSION_REQ:
++		ret = qseecom_ioctl_get_version(argp);
++		break;
++	case QSEECOM_IOCTL_APP_LOADED_QUERY_REQ:
++		ret = qseecom_ioctl_app_loaded_query(client, argp);
++		break;
++	case QSEECOM_IOCTL_LOAD_EXTERNAL_ELF_REQ:
++		ret = qseecom_ioctl_load_external_elf(argp);
++		break;
++	case QSEECOM_IOCTL_UNLOAD_EXTERNAL_ELF_REQ:
++		ret = 0;
++		break;
++	case QSEECOM_IOCTL_LOAD_APP_REQ:
++		ret = qseecom_ioctl_load_app(client, argp);
++		break;
++	case QSEECOM_IOCTL_SET_MEM_PARAM_REQ:
++		ret = qseecom_ioctl_set_mem_param(client, argp);
++		break;
++	case QSEECOM_IOCTL_SEND_CMD_REQ:
++		ret = qseecom_ioctl_send_cmd(client, argp);
++		break;
++	case QSEECOM_IOCTL_SEND_MODFD_CMD_REQ:
++		ret = qseecom_ioctl_send_modfd_cmd(client, argp);
++		break;
++	case QSEECOM_IOCTL_UNLOAD_APP_REQ:
++		ret = qseecom_ioctl_unload_app(client);
++		break;
++	default:
++		ret = -ENOTTY;
++		break;
++	}
++	mutex_unlock(&client->lock);
++	return ret;
++}
++
++static int qseecom_open(struct inode *inode, struct file *file)
++{
++	struct qseecom_client *client;
++
++	client = kzalloc(sizeof(*client), GFP_KERNEL);
++	if (!client)
++		return -ENOMEM;
++
++	mutex_init(&client->lock);
++	file->private_data = client;
++	nonseekable_open(inode, file);
++	return 0;
++}
++
++static int qseecom_release(struct inode *inode, struct file *file)
++{
++	struct qseecom_client *client = file->private_data;
++
++	if (!client)
++		return 0;
++
++	mutex_lock(&client->lock);
++	if (client->app_bound) {
++		mutex_lock(&qseecom_state.scm_lock);
++		qseecom_app_ref_put_locked(client->app_id);
++		client->app_bound = false;
++		client->app_id = 0;
++		mutex_unlock(&qseecom_state.scm_lock);
++	}
++	if (client->sb_dmabuf) {
++		dma_buf_put(client->sb_dmabuf);
++		client->sb_dmabuf = NULL;
++		client->sb_buf = NULL;
++	}
++	mutex_unlock(&client->lock);
++
++	kfree(client);
++	return 0;
++}
++
++static const struct file_operations qseecom_fops = {
++	.owner = THIS_MODULE,
++	.open = qseecom_open,
++	.release = qseecom_release,
++	.unlocked_ioctl = qseecom_unlocked_ioctl,
++};
++
++static struct miscdevice qseecom_miscdev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "qseecom",
++	.fops = &qseecom_fops,
++};
++
++static int __init qseecom_dev_init(void)
++{
++	struct dma_heap_export_info exp_info = {
++		.name = "qseecom",
++		.ops = &qseecom_heap_ops,
++		.priv = &qseecom_state,
++	};
++	struct device_node *np;
++	struct resource r;
++	unsigned long table_va;
++	int ret;
++
++	/* Verify LP64 ABI sizes match msm-4.14 / crates/qseecom/src/uapi.rs */
++	BUILD_BUG_ON(sizeof(struct qseecom_qseos_version_req) != 0x04);
++	BUILD_BUG_ON(sizeof(struct qseecom_set_sb_mem_param_req) != 0x18);
++	BUILD_BUG_ON(sizeof(struct qseecom_send_cmd_req) != 0x20);
++	BUILD_BUG_ON(sizeof(struct qseecom_send_modfd_cmd_req) != 0x40);
++	BUILD_BUG_ON(sizeof(struct qseecom_qseos_app_load_query) != 0x48);
++	BUILD_BUG_ON(sizeof(struct qseecom_load_img_req) != 0x54);
++
++	if (!qcom_scm_is_available())
++		return -EPROBE_DEFER;
++
++	np = of_find_node_by_path("/reserved-memory/memory@5e400000");
++	if (!np || of_address_to_resource(np, 0, &r)) {
++		of_node_put(np);
++		pr_err("qseecom_mem reserved-memory node not found\n");
++		return -ENODEV;
++	}
++	of_node_put(np);
++
++	if (resource_size(&r) < SZ_1M || r.end > U32_MAX) {
++		pr_err("qseecom_mem %pR too small or above 4 GiB\n", &r);
++		return -EINVAL;
++	}
++
++	mutex_init(&qseecom_state.scm_lock);
++	INIT_LIST_HEAD(&qseecom_state.loaded_apps);
++	qseecom_state.carveout_pa = r.start;
++	qseecom_state.carveout_size = resource_size(&r);
++
++	qseecom_state.carveout_va = memremap(qseecom_state.carveout_pa,
++					     qseecom_state.carveout_size,
++					     MEMREMAP_WC);
++	if (!qseecom_state.carveout_va) {
++		pr_err("memremap %pR failed\n", &r);
++		return -ENOMEM;
++	}
++
++	qseecom_state.pool = gen_pool_create(PAGE_SHIFT, -1);
++	if (!qseecom_state.pool) {
++		ret = -ENOMEM;
++		goto err_unmap;
++	}
++
++	ret = gen_pool_add_virt(qseecom_state.pool,
++				(unsigned long)qseecom_state.carveout_va,
++				qseecom_state.carveout_pa,
++				qseecom_state.carveout_size, -1);
++	if (ret)
++		goto err_pool;
++
++	table_va = gen_pool_alloc(qseecom_state.pool, SZ_4K);
++	if (!table_va) {
++		ret = -ENOMEM;
++		goto err_pool;
++	}
++	qseecom_state.table_va = (void *)table_va;
++	qseecom_state.table_pa = gen_pool_virt_to_phys(qseecom_state.pool,
++						       table_va);
++	memset(qseecom_state.table_va, 0, SZ_4K);
++
++	ret = misc_register(&qseecom_miscdev);
++	if (ret) {
++		pr_err("misc_register(/dev/qseecom) failed: %d\n", ret);
++		goto err_table;
++	}
++
++	qseecom_state.heap = dma_heap_add(&exp_info);
++	if (IS_ERR(qseecom_state.heap)) {
++		ret = PTR_ERR(qseecom_state.heap);
++		pr_err("dma_heap_add(qseecom) failed: %d\n", ret);
++		goto err_misc;
++	}
++
++	pr_info("ready: /dev/qseecom + /dev/dma_heap/qseecom on %pR\n", &r);
++	return 0;
++
++err_misc:
++	misc_deregister(&qseecom_miscdev);
++err_table:
++	gen_pool_free(qseecom_state.pool, table_va, SZ_4K);
++err_pool:
++	gen_pool_destroy(qseecom_state.pool);
++err_unmap:
++	memunmap(qseecom_state.carveout_va);
++	return ret;
++}
++module_init(qseecom_dev_init);
++
++MODULE_DESCRIPTION("Motorola doha mainline /dev/qseecom and qseecom dma-heap");
++MODULE_LICENSE("GPL");
++MODULE_IMPORT_NS("DMA_BUF");
++MODULE_IMPORT_NS("DMA_BUF_HEAP");
+-- 
+2.39.5
+

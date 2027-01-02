@@ -340,3 +340,9 @@ CONFIG_HW_RANDOM_QCOM=y
 # as a module so Egis units never have their fingerprint GPIOs claimed at boot.
 CONFIG_SX933X=y
 CONFIG_FPC1020_TEE=m
+
+# Mainline /dev/qseecom + /dev/dma_heap/qseecom bridge (patch 0283) for
+# qcom-open-daemons (fpc-probe / fingerprint HAL). Built as a module so it
+# never touches boot stability until explicitly loaded.
+CONFIG_DMABUF_HEAPS=y
+CONFIG_QCOM_DOHA_QSEECOM_DEV=m
