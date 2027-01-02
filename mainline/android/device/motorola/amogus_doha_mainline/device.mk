@@ -762,11 +762,17 @@ PRODUCT_PACKAGES += \
     libcamera-s5kgm1.yaml \
     doha-camera \
     doha-camera-features.xml
+DOHA_CAMERA_MODULES := $(notdir $(wildcard $(LOCAL_PATH)-kernel/camera-modules/*))
 PRODUCT_VENDOR_PROPERTIES += \
-    ro.hardware.camera=libcamera \
+    ro.hardware.camera=libcamera
+ifneq ($(filter s5k2x5.ko s5kgm1.ko,$(DOHA_CAMERA_MODULES)),)
+PRODUCT_VENDOR_PROPERTIES += \
+    persist.vendor.doha.camera=1 \
+    persist.vendor.doha.camera.gpu_isp=1
+else
+PRODUCT_VENDOR_PROPERTIES += \
     persist.vendor.doha.camera=0
-# Public copy: off, the sensor drivers need patches 0158, 0196 and 0204, which
-# are not in this repository. Set it to 1 if you add the drivers yourself.
+endif
 
 # Deep sleep on by default (#232, #252): init.doha.rc writes the gates at
 # boot completion. "setprop persist.vendor.doha.deepsleep 0" (root) writes
@@ -781,7 +787,6 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_PACKAGES += android.hardware.drm-service.clearkey
 # The drivers of this very kernel build, with its build ID (checked by
 # doha-camera). Not in a modules.load: nothing else may load them.
-DOHA_CAMERA_MODULES := $(notdir $(wildcard $(LOCAL_PATH)-kernel/camera-modules/*))
 PRODUCT_COPY_FILES += \
     $(foreach f,$(DOHA_CAMERA_MODULES),$(LOCAL_PATH)-kernel/camera-modules/$(f):$(TARGET_COPY_OUT_VENDOR)/lib/modules/doha-camera/$(f)) \
     $(LOCAL_PATH)/rootdir/camera/doha-camera.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-camera.rc \

@@ -233,6 +233,9 @@ do_sync() {
 		case $mod in ''|'#'*) continue ;; esac
 		cp "$cm/${mod##*/}" "$k/camera-modules/"
 	done < "$MAINLINE/camera/modules.txt"
+	for mod in s5k2x5.ko s5kgm1.ko; do
+		[ -f "$cm/$mod" ] && cp "$cm/$mod" "$k/camera-modules/"
+	done
 	cp "$cm/kernel-build-id" "$k/camera-modules/"
 
 	# Mesa freedreno (M5, #180): prebuilts built by mesa/build-mesa.sh
