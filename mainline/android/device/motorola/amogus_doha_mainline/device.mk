@@ -884,3 +884,31 @@ $(call inherit-product, vendor/gapps/arm64/arm64-vendor.mk)
 PRODUCT_SOONG_NAMESPACES += vendor/gapps/common vendor/gapps/arm64
 PRODUCT_VENDOR_PROPERTIES += ro.vendor.doha.gapps=1
 endif
+
+# Instant boot with zero blocking AOT stall: keep first-boot, post-OTA, and
+# post-mainline-update dexopt verify-only so lockscreen and launcher appear
+# immediately after reboot. Profile-guided AOT runs in the background
+# (bg-dexopt) pinned to 2 LITTLE cores (0-3) at low cpu.shares (init.doha.rc:
+# 128), leaving the 4 BIG cores (4-7) 100% free for foreground UI.
+PRODUCT_PRODUCT_PROPERTIES += \
+    pm.dexopt.first-boot=verify \
+    pm.dexopt.boot-after-ota=verify \
+    pm.dexopt.boot-after-mainline-update=verify \
+    pm.dexopt.bg-dexopt=speed-profile \
+    pm.dexopt.ab-ota=speed-profile \
+    dalvik.vm.boot-dex2oat-threads=4 \
+    dalvik.vm.background-dex2oat-threads=2 \
+    dalvik.vm.background-dex2oat-cpu-set=0,1,2,3 \
+    dalvik.vm.madvise.odexfile.size=16777216 \
+    dalvik.vm.madvise.vdexfile.size=16777216 \
+    dalvik.vm.usap_pool_enabled=true \
+    dalvik.vm.usap_pool_size_max=2 \
+    dalvik.vm.usap_pool_size_min=1
+
+# Pre-compile boot-critical UI apps into the ROM image so lockscreen, launcher,
+# Settings, and TeleService load at native speed immediately after reboot.
+PRODUCT_DEXPREOPT_SPEED_APPS += \
+    SystemUI \
+    Launcher3QuickStep \
+    Settings \
+    TeleService
